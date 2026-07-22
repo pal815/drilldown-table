@@ -1,0 +1,58 @@
+# 다단계(3~5+) 계층 = nodes 재귀 트리. band(실셀 밴드) 스타일 예시 겸용:
+#   py drilldown_table.py sample_nodes_band.yaml out.xlsx row grey band
+# corner(v14 ㄱ자) 스타일로도 같은 데이터 사용 가능:
+#   py drilldown_table.py sample_nodes_band.yaml out.xlsx row color
+# 규칙: 그룹 = summary(생략/null 가능) + children, 잎 = values. 퍼센트는 "12.3%" 문자열.
+title: 사업부 × 브랜드 × 구분 × 채널 × 속성 인용 현황     # 선택
+unit: "단위: 건 / %"                                     # 선택
+level_labels: [사업부, 브랜드, 구분, 채널, 속성]
+attributes: [1차, "%", 2차, "%"]
+nodes:
+  - label: A사업부
+    summary: [755, null, 839, null]        # 그룹 자신의 행에 표시할 값(비우려면 null)
+    children:
+      - label: 자사
+        summary: [335, "100.0%", 390, "100.0%"]
+        children:
+          - label: 내부(공식)
+            summary: [254, "75.8%", 269, "69.0%"]
+            children:
+              - label: 공식몰
+                summary: [146, "43.6%", 141, "36.2%"]
+                children:
+                  - label: 제품 상세
+                    values: [90, "26.9%", 85, "21.8%"]
+                  - label: 고객지원
+                    values: [56, "16.7%", 56, "14.4%"]
+              - label: 뉴스룸                      # 잎(속성 없음)도 그대로 지원(ragged)
+                values: [108, "32.2%", 128, "32.8%"]
+          - label: 외부(제3자)
+            summary: [81, "24.2%", 121, "31.0%"]
+            children:
+              - label: 리뷰 사이트
+                values: [51, "15.2%", 78, "20.0%"]
+              - label: 커뮤니티
+                values: [30, "9.0%", 43, "11.0%"]
+      - label: 타사
+        summary: [420, "100.0%", 449, "100.0%"]
+        children:
+          - label: 외부(제3자)
+            summary: [420, "100.0%", 449, "100.0%"]
+            children:
+              - label: 가격비교
+                values: [280, "66.7%", 291, "64.8%"]
+              - label: 위키
+                values: [140, "33.3%", 158, "35.2%"]
+  - label: B사업부
+    summary: [598, null, 627, null]
+    children:
+      - label: 자사
+        summary: [405, "100.0%", 393, "100.0%"]
+        children:
+          - label: 내부(공식)
+            summary: [405, "100.0%", 393, "100.0%"]
+            children:
+              - label: 공식몰
+                values: [253, "62.5%", 234, "59.5%"]
+              - label: 뉴스룸
+                values: [152, "37.5%", 159, "40.5%"]

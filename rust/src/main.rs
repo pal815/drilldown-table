@@ -1710,7 +1710,7 @@ fn generate(model: &Value, out: &str, orient: &str, theme_name: &str) -> Result<
 }
 
 fn usage() -> &'static str {
-    "drilldown-table <data.{yaml,json}> <out.{xlsx,docx}> [row|column|both] [color|grey|mono]"
+    "drilldown-table <data.{yaml,json}> <out.{xlsx,docx}> [row|column|both] [color|grey|mono] [corner]\n  (style 'band' is Python-only: py drilldown_table.py DATA OUT row THEME band)"
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -1730,6 +1730,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let out_path = args.get(1).cloned().ok_or("missing output path")?;
     let orient = args.get(2).map(String::as_str).unwrap_or("row");
     let theme_name = args.get(3).map(String::as_str).unwrap_or("color");
+    if let Some(style) = args.get(4) {
+        if style != "corner" {
+            return Err(format!(
+                "style '{style}' is not supported in the Rust build (corner only). \
+                 Use the Python engine: py drilldown_table.py DATA OUT row {theme_name} band"
+            )
+            .into());
+        }
+    }
     let model = load_data(&data_path)?;
     if dump_ir_flag.is_some() {
         let grid = themed(layout(&model, orient)?, theme_name)?;

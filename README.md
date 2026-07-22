@@ -3,12 +3,13 @@
 상위 항목을 좌상단 코너에 두고 세부(drill-through)를 옆 열·아래 행으로 **┌ 모양**으로 펼쳐 묶는,
 기업 보고서·실적 자료식 **계층형 표(일명 "ㄱ자 표")** 를 **Excel(.xlsx)·Word(.docx)·PowerPoint(.pptx)** 로 생성합니다.
 
-**데이터만 주면** 동일한 v14 양식으로 3종 문서를 만들고, **방향 3 × 테마 3**을 옵션으로 받습니다.
+**데이터만 주면** 동일 양식으로 3종 문서를 만들고, **방향 3 × 테마 3 × 스타일 2**를 옵션으로 받습니다.
 
 - **방향** — `row`(항목 세로) · `column`(항목 가로) · `both`(행·열 2D 교차표)
 - **테마** — `color`(네이비/연파랑) · `grey`(그레이스케일) · `mono`(테두리만)
-- **다단계** — 대분류>중분류>… 깊이 2~4단계 자동 인식(행·열), 합계 줄 생략 시 자동 합산, 가지별 깊이 달라도 됨
-- 단일 IR(공용 중간표현) → 3 렌더러. 양식은 v14로 동결.
+- **스타일** — `corner`(기본, v14 ㄱ자 브래킷) · `band`(실셀 밴드형: 단계별 어두운→밝은 세로 밴드, 병합·아웃라인 없음 — row·color/grey 전용, Python 엔진 전용)
+- **다단계** — 대분류>중분류>… 깊이 2~5단계 자동 인식(행·열), 합계 줄 생략 시 자동 합산, 가지별 깊이 달라도 됨
+- 단일 IR(공용 중간표현) → 3 렌더러. corner 양식은 v14로 동결.
 
 ## 결과 예시
 
@@ -66,9 +67,12 @@ py build_web.py      # → app/drilldown_web.html 생성(엔진 바뀌면 다시
 ### 4) Python에서 직접
 ```python
 import drilldown_table as G
-G.generate(model, "out.xlsx", "row", "color")          # 단일
+G.generate(model, "out.xlsx", "row", "color")          # 단일 (v14 ㄱ자)
+G.generate(model, "out.xlsx", "row", "grey", "band")   # 실셀 밴드 스타일(row 전용, Python 전용)
 # 또는 CLI:  py drilldown_table.py data.yaml out.pptx column grey
+#           py drilldown_table.py data.yaml out.xlsx row grey band
 ```
+다단계(3~5+) 계층은 `nodes` 재귀 트리 + `level_labels`로 입력한다(`examples/sample_nodes_band.yaml`).
 
 ---
 

@@ -3,20 +3,22 @@ drilldown_table.py — 드릴다운(corner-header / ┌, 일명 ㄱ자) 계층�
 ================================================================================
 공용 IR(Grid) 한 번 계산 → 백엔드 3개(Excel/Word/PowerPoint)가 동일 양식으로 렌더.
 
-양식(v4.1, 사용자 확정)
-- 라벨 2칸 분리(항목명 띠 + 세부 들여쓰기). 항목명 = HEAD_FILL 세로 띠로 블록 관통(ㄱ 세로획).
-- 헤드라인(항목명+합계) = 가로 띠(ㄱ 가로획). '계' 라벨 없음.
-- 세부(SUB_FILL) = medium 안쪽 ┌로 한 번 더 감싼 부분집합. navy = 코너 1칸.
-- drill-through(Excel 한정) = 아웃라인 그룹 ±버튼.
+스타일 2종 (style 파라미터)
+- "corner" (기본, v14 사용자 확정 ㄱ자): 라벨 2칸 분리(항목명 띠 + 세부 들여쓰기), 항목명 = HEAD_FILL
+  세로 띠로 블록 관통(ㄱ 세로획), 헤드라인 = 가로 띠(ㄱ 가로획), '계' 라벨 없음,
+  세부(SUB_FILL) = medium 안쪽 ┌, navy = 코너/헤더, drill-through(Excel) = 아웃라인 ±버튼.
+- "band" (실셀 밴드형, row 전용·테마 color/grey 전용): 단계별 라벨 열 + 어두운→밝은 밴드가
+  블록을 세로 관통(병합·아웃라인 없음), 값 영역 가로 thin 룰만, 최하위 잎 회색 텍스트, 상단 정렬.
 
 orientation: "row" / "column" / "both"(행·열 모두 ㄱ자, 계 자동합산)
+다단계(3~5+)는 nodes 재귀 트리 + level_labels (2단계 items 스키마는 자동 흡수).
 
 API
-    build_xlsx(model, path, orientation)          # 단일 시트
-    build_workbook(variants, path)                # 다중 시트 [(model, orient, title?)]
-    build_docx(variants, path)                    # 표들을 한 문서에
-    build_pptx(variants, path)                    # 변형당 1슬라이드
-    layout(model, orientation) -> Grid            # IR만 필요할 때
+    build_xlsx(model, path, orientation, theme, style)    # 단일 시트
+    build_workbook(variants, path, theme, style)          # 다중 시트 [(model, orient, title?)]
+    build_docx(variants, path, theme, style)              # 표들을 한 문서에
+    build_pptx(variants, path, theme, style)              # 변형당 1슬라이드
+    layout(model, orientation, style) -> Grid             # IR만 필요할 때
 """
 from __future__ import annotations
 
@@ -34,6 +36,8 @@ C_GRID = "C9D2E0"
 C_HEAVY = "404040"
 C_TEXT = "1A1A1A"
 C_MUTE = "44546A"
+BAND_L0 = "2F5597"                      # band 스타일: 최상위(레벨0) 어두운 밴드(색 테마 기준)
+C_LEAF = "A6A6A6"                       # band 스타일: 최하위 잎 텍스트(회색)
 
 THIN, HEAVY = "thin", "medium"          # 테두리 굵기(문자열 IR)
 _PCT = re.compile(r"^-?\d+(?:\.(\d+))?%$")
@@ -53,9 +57,12 @@ A_LEFT_IND = _Al("left", 1)
 
 # ── 테마(팔레트) ──────────────────────────────────────────────────────────────
 THEME = {
-    "color": dict(navy=C_NAVY, head=HEAD_FILL, sub=SUB_FILL, white=C_WHITE, text=C_TEXT, mute=C_MUTE, grid=C_GRID, heavy=C_HEAVY),
-    "grey":  dict(navy="595959", head="D9D9D9", sub="F2F2F2", white=C_WHITE, text="1A1A1A", mute="404040", grid="BFBFBF", heavy="262626"),
-    "mono":  dict(navy=None, head=None, sub=None, white="000000", text="000000", mute="333333", grid="808080", heavy="000000"),
+    "color": dict(navy=C_NAVY, head=HEAD_FILL, sub=SUB_FILL, white=C_WHITE, text=C_TEXT, mute=C_MUTE, grid=C_GRID, heavy=C_HEAVY,
+                  band_hdr=C_NAVY, band_l0=BAND_L0, leaf=C_LEAF),
+    "grey":  dict(navy="595959", head="D9D9D9", sub="F2F2F2", white=C_WHITE, text="1A1A1A", mute="404040", grid="BFBFBF", heavy="262626",
+                  band_hdr="404040", band_l0="595959", leaf="A6A6A6"),
+    "mono":  dict(navy=None, head=None, sub=None, white="000000", text="000000", mute="333333", grid="808080", heavy="000000",
+                  band_hdr=None, band_l0=None, leaf="595959"),
 }
 
 
@@ -77,6 +84,17 @@ def themed(grid, theme):
     if theme == "color":
         return grid
     T = THEME[theme]
+    if getattr(grid, "_style", "corner") == "band":      # band 스타일: 헤더/밴드/잎 전용 remap
+        if T["band_hdr"] is None:                        # mono = 채움 없음 → 채움으로 구조를 만드는 band와 비호환
+            raise ValueError("band 스타일은 mono 테마와 호환되지 않습니다 (채움이 곧 구조) — grey 또는 color 사용")
+        fmap = {C_NAVY: T["band_hdr"], BAND_L0: T["band_l0"], HEAD_FILL: T["head"], SUB_FILL: T["sub"]}
+        cmap = {C_WHITE: T["white"], C_TEXT: T["text"], C_MUTE: T["mute"], C_LEAF: T["leaf"]}
+        for cell in grid.g.values():
+            if cell.fill in fmap:
+                cell.fill = fmap[cell.fill]
+            if cell.color in cmap:
+                cell.color = cmap[cell.color]
+        return grid
     D = max(getattr(grid, "_depth", 2), 2)
     fmap = {C_NAVY: T["navy"]}
     for k in range(D):                                   # 단계별 채움 램프(2단계면 HEAD/SUB만)
@@ -93,7 +111,7 @@ def themed(grid, theme):
 # ── IR ────────────────────────────────────────────────────────────────────────
 class GCell:
     __slots__ = ("value", "text", "numfmt", "fill", "bold", "size",
-                 "halign", "indent", "wrap", "color", "top", "left", "right", "bottom")
+                 "halign", "indent", "wrap", "color", "top", "left", "right", "bottom", "valign")
 
     def __init__(self):
         self.value = None
@@ -107,6 +125,7 @@ class GCell:
         self.wrap = False
         self.color = C_TEXT
         self.top = self.left = self.right = self.bottom = None
+        self.valign = None                # None=center(기존 동작). band 스타일이 "top" 사용.
 
 
 class Grid:
@@ -310,7 +329,7 @@ def _build_row(grid, m):
             _style(grid.cell(r0, cc), bold=is_hdr, fill=sfill)
         vals = node.get("summary") if is_grp else node.get("values")
         for j in range(A):
-            if vals is not None and vals[j] is not None:
+            if vals is not None and j < len(vals) and vals[j] is not None:
                 _fmt(grid.cell(r0, C_AT0 + j), vals[j])
             _style(grid.cell(r0, C_AT0 + j), bold=is_hdr, fill=sfill)
         st["r"] += 1
@@ -356,6 +375,102 @@ def _build_row(grid, m):
     for j in range(A):
         grid.widths[C_AT0 + j] = 12
     grid.freeze = (hdr + 1, C_AT0)
+
+
+# ── 레이아웃: 행 기준 밴드(실셀) 스타일 ───────────────────────────────────────
+def _band_fill(level, D):
+    """band 단계 채움 — L0=어두운 밴드, L1=HEAD, L2=SUB, 레벨3+·최하위=흰색(채움 없음)."""
+    if level == D - 1 or level >= 3:
+        return None
+    return (BAND_L0, HEAD_FILL, SUB_FILL)[level]
+
+
+def _build_row_band(grid, m):
+    """행 기준 '밴드(실셀)' 스타일 — 참조 양식(인용출처 정리형):
+    단계별 라벨 열 + 어두운→밝은 세로 밴드가 블록 전체를 관통(병합 없음),
+    값 영역은 가로 thin 룰만(세로선·HEAVY 브래킷·아웃라인 없음), 상단 정렬, 행 고정 freeze."""
+    nodes = _nodes_of(m)
+    attrs = m["attributes"]
+    A = len(attrs)
+    DEPTH = _max_depth(nodes)
+    grid._depth = DEPTH
+    grid._style = "band"
+    levels = m.get("level_labels") or [m.get("corner_label", "")] + [""] * (DEPTH - 1)
+    C0, C_AT0, ncol = 1, 1 + DEPTH, DEPTH + A
+    r = _titles(grid, m, 1, ncol)
+
+    hdr = r                                              # 헤더 = 단계명 + 속성명 한 줄(어두운 띠)
+    for j in range(ncol):
+        label = (levels[j] if j < len(levels) else "") if j < DEPTH else attrs[j - DEPTH]
+        _style(_lbl(grid, hdr, C0 + j, label), bold=True, color=C_WHITE, fill=C_NAVY, align=A_LEFT)
+    grid.heights[hdr] = 30
+
+    st = {"r": hdr + 1}
+    row_level = {}
+    ends = []                                            # (level, 블록 마지막 행)
+
+    def emit(node, level):
+        lcol = C0 + level
+        fill = _band_fill(level, DEPTH)
+        deepest = level == DEPTH - 1
+        lcolor = C_WHITE if fill == BAND_L0 else (C_LEAF if deepest and DEPTH > 1 else C_TEXT)
+        r0 = st["r"]
+        row_level[r0] = level
+        for cc in range(C0, lcol):                       # 조상 밴드 지속(라벨 없는 칸에도 채움)
+            _style(grid.cell(r0, cc), fill=_band_fill(cc - C0, DEPTH))
+        _style(_lbl(grid, r0, lcol, node["label"]), bold=fill is not None,
+               size=(11 if level == 0 else 10), color=lcolor, fill=fill, align=A_LEFT)
+        for cc in range(lcol + 1, C_AT0):                # 라벨 우측 연속칸 = 자기 단계 색
+            _style(grid.cell(r0, cc), bold=fill is not None, fill=fill)
+        vals = node.get("summary") if node.get("children") else node.get("values")
+        vbold = fill is not None and level < 2           # 값 bold = 레벨 0·1만
+        for j in range(A):
+            v = vals[j] if vals is not None and j < len(vals) else None
+            if v is not None:
+                _fmt(grid.cell(r0, C_AT0 + j), v)
+            _style(grid.cell(r0, C_AT0 + j), bold=vbold, color=lcolor, fill=fill)
+        st["r"] += 1
+        for ch in node.get("children") or []:
+            emit(ch, level + 1)
+        ends.append((level, st["r"] - 1))
+
+    for n in nodes:
+        emit(n, 0)
+    last = st["r"] - 1
+
+    for rr in range(hdr + 1, last + 1):                  # 값 영역: 가로 thin 룰(레벨0 행은 하단만)
+        for j in range(A):
+            cell = grid.cell(rr, C_AT0 + j)
+            cell.bottom = THIN
+            if row_level[rr] != 0:
+                cell.top = THIN
+        if row_level[rr] == DEPTH - 1:                   # 최하위 잎 라벨 좌측 세로선
+            _edges(grid.cell(rr, C0 + DEPTH - 1), left=THIN)
+    for rr in range(hdr + 1, last):                      # 라벨 영역: 흰 칸 위주 가로 룰(다음 행 라벨 열 우측)
+        for cc in range(C0 + row_level[rr + 1] + 1, C_AT0):
+            cell = grid.cell(rr, cc)
+            if cell.fill is None:
+                cell.bottom = THIN
+    for level, r1 in ends:                               # 블록 끝: 자기 라벨 열에 구분선(레벨1+)
+        if level >= 1:
+            grid.cell(r1, C0 + level).bottom = THIN
+
+    for (rr, cc), cell in grid.g.items():                # 정렬: 데이터 상단, 헤더 중앙
+        if rr == hdr:
+            cell.valign = "center"
+        elif rr > hdr:
+            cell.valign = "top"
+
+    grid.widths[C0] = 11
+    for d in range(1, DEPTH):
+        grid.widths[C0 + d] = 14 if d == 1 else 12
+    if DEPTH >= 3:
+        grid.widths[C0 + DEPTH - 2] = 24
+    if DEPTH >= 2:
+        grid.widths[C0 + DEPTH - 1] = 22
+    for j in range(A):
+        grid.widths[C_AT0 + j] = 9
+    grid.freeze = (hdr + 1, 1)                           # 행만 고정(열 고정 없음)
 
 
 # ── 레이아웃: 열 기준 ─────────────────────────────────────────────────────────
@@ -407,7 +522,7 @@ def _build_column_ndepth(grid, m):
             _style(grid.cell(rr, c0), bold=is_hdr, fill=sfill)
         vals = node.get("summary") if is_grp else node.get("values")
         for i in range(A):
-            if vals is not None and vals[i] is not None:
+            if vals is not None and i < len(vals) and vals[i] is not None:
                 _fmt(grid.cell(R_DATA0 + i, c0), vals[i])
             _style(grid.cell(R_DATA0 + i, c0), bold=is_hdr, fill=sfill)
         st["c"] += 1
@@ -627,10 +742,17 @@ _BUILDERS = {"row": _build_row, "column": _build_column, "both": _build_both}
 _DEFTITLE = {"row": "행기준 ㄱ자", "column": "열기준 ㄱ자", "both": "행+열 ㄱ자"}
 
 
-def layout(model, orientation="row") -> Grid:
+def layout(model, orientation="row", style="corner") -> Grid:
     if orientation not in _BUILDERS:
         raise ValueError("orientation must be 'row', 'column' or 'both'")
+    if style not in ("corner", "band"):
+        raise ValueError("style must be 'corner' (v14 ㄱ자) or 'band' (실셀 밴드)")
     grid = Grid()
+    if style == "band":
+        if orientation != "row":
+            raise ValueError("band 스타일은 현재 row 방향 전용입니다 (column/both는 corner 스타일 사용)")
+        _build_row_band(grid, model)
+        return grid
     _BUILDERS[orientation](grid, model)
     return grid
 
@@ -708,8 +830,9 @@ def render_xlsx(grid, ws, *, grid_color=C_GRID, heavy_color=C_HEAVY):
         x.font = Font(name=FONT, bold=cell.bold, size=cell.size, color=cell.color)
         if cell.fill:
             x.fill = PatternFill("solid", fgColor=cell.fill)
-        if cell.halign:
-            x.alignment = Alignment(horizontal=cell.halign, vertical="center", indent=cell.indent, wrap_text=cell.wrap)
+        if cell.halign or cell.valign:
+            x.alignment = Alignment(horizontal=cell.halign, vertical=cell.valign or "center",
+                                    indent=cell.indent, wrap_text=cell.wrap)
         x.border = Border(top=side.get(cell.top), left=side.get(cell.left),
                           right=side.get(cell.right), bottom=side.get(cell.bottom))
     for (r1, c1, r2, c2) in grid.merges:
@@ -730,28 +853,28 @@ def render_xlsx(grid, ws, *, grid_color=C_GRID, heavy_color=C_HEAVY):
         ws.freeze_panes = ws.cell(*grid.freeze)
 
 
-def build_workbook(variants, path, theme="color"):
+def build_workbook(variants, path, theme="color", style="corner"):
     from openpyxl import Workbook
     T = THEME[theme]
     wb = Workbook()
     wb.remove(wb.active)
     for v in variants:
         model, orient = v[0], v[1]
-        title = v[2] if len(v) > 2 else _DEFTITLE[orient]
+        title = v[2] if len(v) > 2 else ("행기준 밴드" if style == "band" else _DEFTITLE[orient])
         ws = wb.create_sheet(title)
-        render_xlsx(themed(layout(model, orient), theme), ws, grid_color=T["grid"], heavy_color=T["heavy"])
+        render_xlsx(themed(layout(model, orient, style), theme), ws, grid_color=T["grid"], heavy_color=T["heavy"])
     wb.save(path)
     return path
 
 
-def build_xlsx(model, path, orientation="row", theme="color"):
-    return build_workbook([(model, orientation)], path, theme)
+def build_xlsx(model, path, orientation="row", theme="color", style="corner"):
+    return build_workbook([(model, orientation)], path, theme, style)
 
 
-def add_sheet(wb, model, orientation="row", title=None, theme="color"):
+def add_sheet(wb, model, orientation="row", title=None, theme="color", style="corner"):
     T = THEME[theme]
-    ws = wb.create_sheet(title or _DEFTITLE[orientation])
-    render_xlsx(themed(layout(model, orientation), theme), ws, grid_color=T["grid"], heavy_color=T["heavy"])
+    ws = wb.create_sheet(title or ("행기준 밴드" if style == "band" else _DEFTITLE[orientation]))
+    render_xlsx(themed(layout(model, orientation, style), theme), ws, grid_color=T["grid"], heavy_color=T["heavy"])
     return ws
 
 
@@ -819,7 +942,7 @@ def render_docx(grid, doc, *, grid_color=C_GRID, heavy_color=C_HEAVY):
                 continue
             cell = grid.g.get((r, c)) or GCell()
             tc = tbl.cell(r - 1, c - 1)
-            tc.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            tc.vertical_alignment = WD_ALIGN_VERTICAL.TOP if cell.valign == "top" else WD_ALIGN_VERTICAL.CENTER
             para = tc.paragraphs[0]
             para.paragraph_format.space_after = Pt(0)
             para.paragraph_format.space_before = Pt(0)
@@ -867,7 +990,7 @@ def render_docx(grid, doc, *, grid_color=C_GRID, heavy_color=C_HEAVY):
     return tbl
 
 
-def build_docx(variants, path, theme="color"):
+def build_docx(variants, path, theme="color", style="corner"):
     from docx import Document
     from docx.shared import Inches
     T = THEME[theme]
@@ -876,7 +999,7 @@ def build_docx(variants, path, theme="color"):
     sec.left_margin = sec.right_margin = Inches(0.6)
     for i, v in enumerate(variants):
         model, orient = v[0], v[1]
-        render_docx(themed(layout(model, orient), theme), doc, grid_color=T["grid"], heavy_color=T["heavy"])
+        render_docx(themed(layout(model, orient, style), theme), doc, grid_color=T["grid"], heavy_color=T["heavy"])
         if i < len(variants) - 1:
             doc.add_paragraph()
     doc.save(path)
@@ -958,7 +1081,7 @@ def render_pptx(grid, slide, *, left_in=0.4, top_in=0.4, max_w_in=12.5, row_h_in
             tc = tbl.cell(r - 1, c - 1)
             tc.margin_left = tc.margin_right = Inches(0.04)
             tc.margin_top = tc.margin_bottom = Inches(0.01)
-            tc.vertical_anchor = MSO_ANCHOR.MIDDLE
+            tc.vertical_anchor = MSO_ANCHOR.TOP if cell.valign == "top" else MSO_ANCHOR.MIDDLE
             tf = tc.text_frame
             tf.word_wrap = bool(cell.wrap)
             p = tf.paragraphs[0]
@@ -979,7 +1102,7 @@ def render_pptx(grid, slide, *, left_in=0.4, top_in=0.4, max_w_in=12.5, row_h_in
     return gf
 
 
-def build_pptx(variants, path, theme="color"):
+def build_pptx(variants, path, theme="color", style="corner"):
     from pptx import Presentation
     from pptx.util import Inches
     T = THEME[theme]
@@ -990,7 +1113,7 @@ def build_pptx(variants, path, theme="color"):
     for v in variants:
         model, orient = v[0], v[1]
         slide = prs.slides.add_slide(blank)
-        render_pptx(themed(layout(model, orient), theme), slide, grid_color=T["grid"], heavy_color=T["heavy"])
+        render_pptx(themed(layout(model, orient, style), theme), slide, grid_color=T["grid"], heavy_color=T["heavy"])
     prs.save(path)
     return path
 
@@ -1060,27 +1183,29 @@ def load_data(path):
     return json.loads(text)
 
 
-def generate(data, path, orientation="row", theme="color"):
+def generate(data, path, orientation="row", theme="color", style="corner"):
     """단일 표 1개 생성 — 출력 확장자(.xlsx/.docx/.pptx)로 포맷 자동 판별."""
     ext = path.rsplit(".", 1)[-1].lower()
     if ext == "xlsx":
-        build_xlsx(data, path, orientation, theme)
+        build_xlsx(data, path, orientation, theme, style)
     elif ext == "docx":
-        build_docx([(data, orientation)], path, theme)
+        build_docx([(data, orientation)], path, theme, style)
     elif ext == "pptx":
-        build_pptx([(data, orientation)], path, theme)
+        build_pptx([(data, orientation)], path, theme, style)
     else:
         raise ValueError("출력 확장자는 .xlsx / .docx / .pptx 중 하나여야 합니다")
     return path
 
 
 _USAGE = ("drilldown-table CLI\n"
-          "  py drilldown_table.py DATA OUT [orient] [theme]\n"
+          "  py drilldown_table.py DATA OUT [orient] [theme] [style]\n"
           "    DATA   : data file (.json or .yaml)\n"
           "    OUT    : output (.xlsx | .docx | .pptx -- format from extension)\n"
           "    orient : row | column | both     (default row)\n"
           "    theme  : color | grey | mono      (default color)\n"
+          "    style  : corner | band            (default corner=v14 ㄱ자, band=실셀 밴드·row 전용)\n"
           "  ex) py drilldown_table.py data.yaml out.pptx both grey\n"
+          "  ex) py drilldown_table.py data.yaml out.xlsx row grey band\n"
           "  no args -> demo: drilldown_sample.{xlsx,docx,pptx}")
 
 
@@ -1091,8 +1216,9 @@ if __name__ == "__main__":
     elif len(a) >= 2:
         orient = a[2] if len(a) > 2 else "row"
         theme = a[3] if len(a) > 3 else "color"
-        generate(load_data(a[0]), a[1], orient, theme)
-        print(f"saved {a[1]}  (orient={orient}, theme={theme})")
+        style = a[4] if len(a) > 4 else "corner"
+        generate(load_data(a[0]), a[1], orient, theme, style)
+        print(f"saved {a[1]}  (orient={orient}, theme={theme}, style={style})")
     else:
         base = "drilldown_sample"
         build_workbook(_VARIANTS, base + ".xlsx")
