@@ -1,7 +1,7 @@
 {
   "name": "drilldown-table",
-  "version": "1.0.0",
-  "description": "드릴다운(corner-header / ┌, 일명 ㄱ자) 계층형 표 생성기 — 상위 항목을 좌상단 코너에 두고 세부(drill-through)를 옆·아래로 ┌ 모양으로 펼쳐 묶는 기업 보고서식 표를 Excel·Word·PowerPoint 3종, 컬러/그레이/테두리만 3테마, 행/열/행+열 3방향, ㄱ자(corner)/실셀 밴드(band) 2스타일로 생성. 3~5단계 다단계(nodes) 지원. 공용 IR 단일 소스.",
+  "version": "1.1.0",
+  "description": "드릴다운(corner-header / ┌, 일명 ㄱ자) 계층형 표 생성기 — 상위 항목을 좌상단 코너에 두고 세부(drill-through)를 옆·아래로 ┌ 모양으로 펼쳐 묶는 기업 보고서식 표를 Excel·Word·PowerPoint 3종, 컬러/그레이/테두리만 3테마, 행/열/행+열 3방향, ㄱ자(corner)/실셀 밴드(band) 2스타일로 생성. 3~8단계 다단계(nodes) 지원. Windows x64 오프라인 생성 지원.",
   "author": "pal815",
   "keywords": ["table", "corner-header", "drill-down", "drilldown", "ㄱ자", "기역자", "xlsx", "docx", "pptx", "report"],
   "skills": ["./SKILL.md"],

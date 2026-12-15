@@ -15,7 +15,7 @@ $ENGINE = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path   # v14 엔진 단�
 $NAME   = "드릴다운표생성기"
 
 $flags = @(
-  "--noconfirm", "--clean", "--name", $NAME,
+  "--noconfirm", "--name", $NAME,
   "--paths", $ENGINE, "--hidden-import", "drilldown_table",
   "--collect-data", "pptx", "--collect-data", "docx", "--collect-data", "openpyxl",
   "--collect-data", "customtkinter",
@@ -33,11 +33,17 @@ $flags += "app.py"
 
 Write-Host "엔진 단일소스: $ENGINE" -ForegroundColor Cyan
 Write-Host "빌드: py -m PyInstaller $($flags -join ' ')" -ForegroundColor Cyan
-py -m PyInstaller @flags
+python -m PyInstaller @flags
+if ($LASTEXITCODE) { throw "PyInstaller failed" }
 
 # 배포물에 입력양식 동봉
 $distRoot = if ($OneFile) { "dist" } else { "dist\$NAME" }
-py -X utf8 -c "import excel_io,os; excel_io.make_template(os.path.join(r'$distRoot','입력양식.xlsx')); print('입력양식.xlsx 동봉 ->', r'$distRoot')"
+python -X utf8 -c "import excel_io,os; excel_io.make_template(os.path.join(r'$distRoot','입력양식.xlsx')); print('입력양식.xlsx 동봉 ->', r'$distRoot')"
 
+if ($LASTEXITCODE) { throw "Template build failed" }
+Copy-Item -LiteralPath (Join-Path $ENGINE 'bin/windows-x64/drilldown-table.exe') -Destination $distRoot -Force
+Copy-Item -LiteralPath (Join-Path $ENGINE 'LICENSE') -Destination $distRoot -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot '사용법.txt') -Destination $distRoot -Force
+Get-ChildItem (Join-Path $ENGINE 'examples') -Filter '*.yaml' | Copy-Item -Destination $distRoot -Force
 Write-Host "`n완료. 배포물: $distRoot" -ForegroundColor Green
 Write-Host "코드서명(권장): Azure Trusted Signing 또는 signtool 로 $NAME.exe 서명 후 배포." -ForegroundColor Yellow

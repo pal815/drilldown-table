@@ -19,6 +19,9 @@ YAML/JSON 을 사용자에게 노출하지 않기 위한 '엑셀 입력 어댑�
   7행~: A=행그룹, B=행세부, C~=교차 값.  계/총계는 엔진이 자동 합산.
 """
 import os
+import csv
+import io
+from decimal import Decimal
 import re
 import tempfile
 
@@ -27,7 +30,7 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
 SHEET_ROWCOL = "행·열"
 SHEET_BOTH = "행+열(교차)"
-_SUMMARY_LABELS = {"계", "합계", "소계", "합", "total", "sum"}
+_SUMMARY_LABELS = {"계", "합계", "소계", "총계", "합", "total", "sum"}
 
 
 # ── 셀 값 읽기 (퍼센트 서식 → "NN%" 문자열) ──────────────────────────────
@@ -39,9 +42,8 @@ def _val(cell):
         v = v.strip()
         return v if v else None
     fmt = cell.number_format or ""
-    if "%" in fmt:  # Excel은 21% 를 0.21+퍼센트서식으로 저장 → "21%" 문자열 복원
-        pct = v * 100
-        return f"{int(round(pct))}%" if abs(pct - round(pct)) < 1e-9 else f"{pct:g}%"
+    if type(v) in (int, float) and "%" in re.sub(r'".*?"|\\.', "", fmt):  # Excel은 21% 를 0.21+퍼센트서식으로 저장 → "21%" 문자열 복원
+        return format((Decimal(str(v)) * 100).normalize(), "f") + "%"
     return v
 
 
@@ -97,17 +99,17 @@ def _autosum(nodes, A):
             _autosum(n["children"], A)
             cur = n.get("summary")
             if cur is None or all(v is None for v in cur):
-                acc, seen, ok = [0] * A, [False] * A, [True] * A
+                from drilldown_table import numeric_sum
+                acc, ok = [[] for _ in range(A)], [True] * A
                 for ch in n["children"]:
                     cv = _node_vals(ch) or [None] * A
                     for j in range(A):
                         x = cv[j] if j < len(cv) else None
                         if isinstance(x, (int, float)) and not isinstance(x, bool):
-                            acc[j] += x
-                            seen[j] = True
-                        elif x is not None:
+                            acc[j].append(x)
+                        else:
                             ok[j] = False              # 퍼센트/문자 → 합산 불가
-                n["summary"] = [acc[j] if (ok[j] and seen[j]) else None for j in range(A)]
+                n["summary"] = [numeric_sum(acc[j]) if (ok[j] and acc[j]) else None for j in range(A)]
 
 
 def _read_rowcol_ndepth(ws, LABELCOLS, header_row=5, data_start=6):
@@ -133,19 +135,22 @@ def _read_rowcol_ndepth(ws, LABELCOLS, header_row=5, data_start=6):
         vals = [_val(ws.cell(r, LABELCOLS + 1 + j)) for j in range(A)]
         kdeep = max((i + 1 for i, x in enumerate(labs) if x), default=0)
         if kdeep == 0:
+            if any(v is not None for v in vals):
+                raise ValueError(f"{r}행에 분류명이 없습니다.")
             continue
-        if labs[kdeep - 1].lower() in _SUMMARY_LABELS:  # 명시 '계'(위치무관) → 상위 그룹 summary
-            tgt = path[kdeep - 2] if kdeep >= 2 else (roots[-1] if roots else None)
-            if tgt is not None:
-                promote(tgt)
-                tgt["summary"] = vals
-            continue
+        summary = labs[kdeep-1].lower() in _SUMMARY_LABELS
+        if summary:
+            if kdeep == 1:
+                raise ValueError(f"{r}행 합계는 상위 분류 오른쪽에 적어 주세요.")
+            labs[kdeep-1] = ""
         # 한 행에 새 라벨이 여러 개일 수 있음(상위가 바뀌면 하위도 새로). 값은 가장 깊은 노드에.
         changed, deepest = False, None
         for lev in range(LABELCOLS):
             lab = labs[lev]
             if not lab:
                 continue
+            if lev and path[lev-1] is None:
+                raise ValueError(f"{r}행에서 {lev}단계 상위 분류를 찾을 수 없습니다.")
             if changed or path[lev] is None or path[lev]["label"] != lab:
                 node = {"label": lab, "children": None, "summary": None, "values": None}
                 if lev >= 1 and path[lev - 1] is not None:
@@ -159,11 +164,18 @@ def _read_rowcol_ndepth(ws, LABELCOLS, header_row=5, data_start=6):
                 changed, deepest = True, node
             else:
                 deepest = path[lev]
-        if deepest is not None and any(v is not None for v in vals):
-            if deepest["children"] is None:
-                deepest["values"] = vals
-            else:
-                deepest["summary"] = vals
+        if summary:
+            deepest = path[kdeep-2]
+            if deepest is None:
+                raise ValueError(f"{r}행 합계의 상위 항목이 없습니다.")
+        if deepest is not None:
+            field = "values" if deepest["children"] is None else "summary"
+            if deepest.get(field) is not None and any(x is not None for x in deepest[field]):
+                raise ValueError(f"{r}행의 {deepest['label']} 값이 중복됩니다.")
+            if summary:
+                promote(deepest)
+                field = "summary"
+            deepest[field] = vals
     if not roots:
         raise ValueError("데이터 행을 찾지 못했습니다.")
     _autosum(roots, A)
@@ -175,12 +187,35 @@ def _read_rowcol_ndepth(ws, LABELCOLS, header_row=5, data_start=6):
     return model
 
 
-def read_rowcol(ws):
-    """라벨 열 개수를 자동 감지 → 2단계는 기존 items, 3+단계는 nodes 트리."""
-    LABELCOLS = _detect_label_cols(ws)
-    if LABELCOLS <= 2:
+
+def _inspect(ws, both=False):
+    if ws.max_column * ws.max_row > 2000000:
+        raise ValueError("입력 범위가 너무 큽니다. 빈 서식 영역을 제외하고 표만 복사해 주세요.")
+    width = 0
+    for row in ws.iter_rows():
+        for cell in row:
+            if cell.value is None:
+                continue
+            if cell.data_type in ("e", "f"):
+                raise ValueError(f"{cell.coordinate}에 수식 또는 오류가 있습니다. 계산 결과를 값으로 붙여넣으세요.")
+            if cell.row >= 5:
+                width = max(width, cell.column)
+    for c in range(3 if both else 1, width+1):
+        header = ws.cell(6 if both else 5, c)
+        if not _s(header.value):
+            raise ValueError(f"{header.coordinate}에 열 이름이 없습니다.")
+    return width
+
+
+def read_rowcol(ws, depth=None):
+    width = _inspect(ws)
+    if depth is None:
+        depth = 2 if _s(ws["B5"].value) == "세부" else max(2, _detect_label_cols(ws))
+    if depth < 2 or depth > 8 or depth >= width:
+        raise ValueError("분류 열 수를 2~8개로 지정하고 오른쪽에 값 열을 하나 이상 두세요.")
+    if depth == 2:
         return _read_rowcol_2level(ws)
-    return _read_rowcol_ndepth(ws, LABELCOLS)
+    return _read_rowcol_ndepth(ws, depth)
 
 
 def _read_rowcol_2level(ws):
@@ -199,9 +234,14 @@ def _read_rowcol_2level(ws):
         if a and (cur is None or a != cur["label"]):   # A 비었거나 직전과 같으면 같은 항목으로 이어붙임(병합/단일/반복 모두 지원)
             cur = {"label": a, "details": []}
             items.append(cur)
-        if cur is None:
+        has_values = any(v is not None for v in vals)
+        if not (a or b or has_values):
             continue
-        if b.lower() in _SUMMARY_LABELS:
+        if cur is None or (not a and not b):
+            raise ValueError(f"{r}행의 항목 또는 세부 이름이 없습니다.")
+        if b.lower() in _SUMMARY_LABELS or (a and not b and has_values):
+            if "summary" in cur:
+                raise ValueError(f"{r}행 합계가 중복됩니다.")
             cur["summary"] = vals
         elif b:
             cur["details"].append({"label": b, "values": vals})
@@ -217,6 +257,7 @@ def _read_rowcol_2level(ws):
 
 # ── 읽기: 행+열(교차) 시트 → model ──────────────────────────────────────
 def read_both(ws):
+    _inspect(ws, True)
     cols, c = [], 3  # (열인덱스, 열그룹라벨, 열세부라벨)  ※ 병합/빈칸은 forward-fill
     last_cg = None
     while True:
@@ -225,7 +266,11 @@ def read_both(ws):
             break
         if _s(cg):
             last_cg = _s(cg)
-        cols.append((c, last_cg, _s(cd) or None))
+        if not last_cg or last_cg.lower() in _SUMMARY_LABELS or _s(cd).lower() in _SUMMARY_LABELS:
+            raise ValueError(f"{ws.cell(5,c).coordinate} 열 그룹과 세부 이름을 확인하고 합계 열을 제외하세요.")
+        if any(g == last_cg and d == _s(cd) for _, g, d in cols):
+            raise ValueError(f"{ws.cell(6,c).coordinate} 열이 중복됩니다.")
+        cols.append((c, last_cg, _s(cd)))
         c += 1
     if not cols:
         raise ValueError("행+열 시트 5~6행 C열부터 열그룹/열세부를 적어주세요.")
@@ -245,8 +290,12 @@ def read_both(ws):
         if a:
             last_rg = a
         rg = last_rg
-        if not rg or not b:
+        if not a and not b and all(ws.cell(r, i).value is None for i, _, _ in cols):
             continue
+        if not rg or rg.lower() in _SUMMARY_LABELS or not b or b.lower() in _SUMMARY_LABELS:
+            raise ValueError(f"{r}행의 그룹과 세부 이름을 확인하고 합계 행을 제외하세요.")
+        if b in data.get(rg, {}):
+            raise ValueError(f"{r}행 {rg}/{b} 항목이 중복됩니다.")
         if rg not in rg_map:
             rg_map[rg] = {"label": rg, "details": []}
             row_groups.append(rg_map[rg])
@@ -255,7 +304,9 @@ def read_both(ws):
         data[rg][b] = {}
         for ci, cg, cd in cols:
             v = _val(ws.cell(r, ci))
-            data[rg][b].setdefault(cg, {})[cd] = 0 if v is None else v
+            if type(v) not in (int, float):
+                raise ValueError(f"{ws.cell(r, ci).coordinate}에 숫자를 적어 주세요. 빈칸은 합산할 수 없습니다.")
+            data[rg][b].setdefault(cg, {})[cd] = v
     if not row_groups:
         raise ValueError("행+열 시트 7행부터 행그룹/행세부/값을 채워주세요.")
 
@@ -276,6 +327,7 @@ _XL_OOXML = 51  # xlOpenXMLWorkbook
 def _excel_app():
     import win32com.client as w  # Windows + Excel 설치 필요(지연 import)
     xl = w.DispatchEx("Excel.Application")
+    xl.AutomationSecurity = 3
     xl.Visible = False
     xl.DisplayAlerts = False
     try:
@@ -291,9 +343,9 @@ def normalize_via_com(path, password=None):
     xl = _excel_app()
     try:
         if password:
-            wb = xl.Workbooks.Open(Filename=path, ReadOnly=True, Password=password)
+            wb = xl.Workbooks.Open(Filename=path, UpdateLinks=0, ReadOnly=True, Password=password)
         else:
-            wb = xl.Workbooks.Open(Filename=path, ReadOnly=True)
+            wb = xl.Workbooks.Open(Filename=path, UpdateLinks=0, ReadOnly=True)
         fd, tmp = tempfile.mkstemp(prefix="dd_norm_", suffix=".xlsx")
         os.close(fd)
         os.remove(tmp)  # SaveAs가 새로 생성
@@ -316,9 +368,9 @@ def extract_to_txt(path, out_dir, all_sheets=True, password=None):
     made = []
     try:
         if password:
-            wb = xl.Workbooks.Open(Filename=path, ReadOnly=True, Password=password)
+            wb = xl.Workbooks.Open(Filename=path, UpdateLinks=0, ReadOnly=True, Password=password)
         else:
-            wb = xl.Workbooks.Open(Filename=path, ReadOnly=True)
+            wb = xl.Workbooks.Open(Filename=path, UpdateLinks=0, ReadOnly=True)
         sheets = list(wb.Worksheets) if all_sheets else [wb.Worksheets(1)]
         for ws in sheets:
             vals = ws.UsedRange.Value
@@ -345,18 +397,18 @@ def _load_wb(path, com, password):
     """(workbook, 정리할_임시경로) 반환. com: True=강제COM, False=openpyxl만, 'auto'=실패시COM."""
     if com is True:
         tmp = normalize_via_com(path, password)
-        return openpyxl.load_workbook(tmp, data_only=True), tmp
+        return openpyxl.load_workbook(tmp, data_only=False), tmp
     try:
-        return openpyxl.load_workbook(path, data_only=True), None
+        return openpyxl.load_workbook(path, data_only=False), None
     except Exception:
         if com is False:
             raise
         tmp = normalize_via_com(path, password)   # DRM/암호화/구형 → Excel로 정규화
-        return openpyxl.load_workbook(tmp, data_only=True), tmp
+        return openpyxl.load_workbook(tmp, data_only=False), tmp
 
 
 # ── 진입점: 파일 + orient → model ──────────────────────────────────────
-def read_model(path, orient, com="auto", password=None):
+def read_model(path, orient, com="auto", password=None, depth=None):
     """입력 엑셀 → model dict.
     com='auto'(기본): openpyxl 먼저, DRM/암호화 등으로 실패하면 Excel COM으로 정규화 후 재시도.
     com=True: 처음부터 Excel COM(보호 파일 확실할 때). com=False: openpyxl만."""
@@ -368,8 +420,9 @@ def read_model(path, orient, com="auto", password=None):
             return read_both(wb[SHEET_BOTH])
         if SHEET_ROWCOL not in wb.sheetnames:
             raise ValueError(f"'{SHEET_ROWCOL}' 시트가 없습니다. 입력양식.xlsx 의 행·열 시트를 채워주세요.")
-        return read_rowcol(wb[SHEET_ROWCOL])
+        return read_rowcol(wb[SHEET_ROWCOL], depth)
     finally:
+        wb.close()
         if tmp and os.path.exists(tmp):
             try:
                 os.remove(tmp)
@@ -386,37 +439,38 @@ def _coerce(s):
         return None
     if s.endswith("%"):          # 퍼센트는 문자열 그대로 ("21%")
         return s
-    t = s.replace(",", "")       # 천단위 구분 제거 후 숫자 시도
-    try:
-        fv = float(t)
-        return int(fv) if fv.is_integer() else fv
-    except ValueError:
-        return s                 # 일반 텍스트
+    if not re.fullmatch(r"[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?", s):
+        return s
+    t = Decimal(s.replace(",", ""))
+    if t and (t.adjusted() > 307 or t.adjusted() < -308 or len(t.normalize().as_tuple().digits) > 15):
+        raise ValueError(f"{s[:40]} 값의 자릿수를 확인하세요. 식별자는 분류 열에 넣어 주세요.")
+    return int(t) if t == t.to_integral_value() else float(t)
 
 
-def _grid_to_wb(grid, orient):
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = SHEET_BOTH if orient == "both" else SHEET_ROWCOL
-    for i, row in enumerate(grid):          # grid[0] → 시트 5행(헤더/열그룹), 데이터는 그 아래
-        for j, cell in enumerate(row):
-            v = _coerce(cell)
-            if v is not None:
-                ws.cell(5 + i, 1 + j, v)
-    return wb
-
-
-def read_model_from_text(text, orient):
-    """엑셀에서 복사한 TSV(붙여넣기) → model.
-    row/column: 첫 줄=헤더(항목·세부·속성…), 그 아래=데이터('계'=합계줄).
-    both: 1줄=열그룹, 2줄=열세부, 3줄부터=행항목·행세부·교차값."""
-    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    grid = [ln.split("\t") for ln in text.split("\n")]
-    grid = [r for r in grid if any((c or "").strip() for c in r)]   # 완전 빈 줄 제거
-    if not grid:
-        raise ValueError("붙여넣은 내용이 비어 있습니다. 엑셀에서 표 영역을 복사한 뒤 붙여넣어 주세요.")
-    ws = _grid_to_wb(grid, orient).active
-    return read_both(ws) if orient == "both" else read_rowcol(ws)
+def read_model_from_text(text, orient, depth=None):
+    rows = csv.reader(io.StringIO((text or "").lstrip("\ufeff")), delimiter="\t", strict=True)
+    ws = openpyxl.Workbook().active
+    for i, row in enumerate(rows, 5):
+        for j, raw in enumerate(row, 1):
+            if len(raw) > 32767:
+                raise ValueError(f"{i-4}번째 줄의 {j}열이 너무 깁니다.")
+            if raw.strip():
+                cell = ws.cell(i,j,raw.strip())
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+    if ws.max_row < 5:
+        raise ValueError("머리글과 데이터를 함께 복사해 주세요.")
+    both = orient == "both"
+    _inspect(ws, both)
+    if not both and depth is None:
+        depth = 2 if _s(ws["B5"].value) == "세부" else max(2, _detect_label_cols(ws))
+    for row in ws.iter_rows(min_row=7 if both else 6, min_col=3 if both else depth+1):
+        for cell in row:
+            if cell.value is not None:
+                value = _coerce(cell.value)
+                if not isinstance(value, str):
+                    cell.value = value
+    return read_both(ws) if orient == "both" else read_rowcol(ws, depth)
 
 
 # ── 입력양식 생성 (예시 데이터 미리채움 + 스타일) ────────────────────────

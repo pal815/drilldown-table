@@ -7,7 +7,7 @@
 #
 # 동기화 대상: 엔진(drilldown_table.py) · 검수 렌더 · examples.
 #  - Claude(~/.claude/skills/drilldown-table): SKILL.md · .claude-plugin · commands 까지 전부.
-#  - Codex (~/.codex/skills/drilldown-table) : 엔진/예시/렌더만. Codex의 SKILL.md·agents/ 는
+#  - Codex (~/.codex/skills/drilldown-table) : 엔진/예시/렌더와 SKILL.md 본문을 갱신한다. Codex의 메타데이터와 agents/ 는
 #    프런트매터 컨벤션이 달라 보존(덮어쓰지 않음).
 param([switch]$Claude, [switch]$Codex)
 $ErrorActionPreference = 'Stop'
@@ -24,7 +24,7 @@ function Sync-Common([string]$dst) {
   New-Item -ItemType Directory $dst -Force | Out-Null
   foreach ($f in $engineFiles) { Copy-Item (Join-Path $root $f) (Join-Path $dst $f) -Force }
   Copy-Dir (Join-Path $root 'examples') (Join-Path $dst 'examples')
-  # 프리빌트 Rust 바이너리(xlsx/docx Python 불필요). 있으면 동봉.
+  # 프리빌트 Rust 바이너리(xlsx/docx/pptx Python 불필요). 있으면 동봉.
   if (Test-Path (Join-Path $root 'bin')) { Copy-Dir (Join-Path $root 'bin') (Join-Path $dst 'bin') }
 }
 
@@ -39,6 +39,16 @@ if ($Claude) {
 if ($Codex) {
   $d = Join-Path $HOME '.codex\skills\drilldown-table'
   Sync-Common $d
-  Write-Host "  Codex 스킬 동기화 완료(엔진/예시/렌더만; SKILL.md·agents 보존) -> $d" -ForegroundColor Green
+  $file = Join-Path $d 'SKILL.md'
+  $source = Get-Content -Raw -Encoding UTF8 (Join-Path $root 'SKILL.md')
+  $pattern = '(?s)\A---\r?\n.*?\r?\n---\r?\n'
+  if (Test-Path -LiteralPath $file) {
+    $current = Get-Content -Raw -Encoding UTF8 $file
+    $front = [regex]::Match($current, $pattern)
+    if (!$front.Success -or $source -notmatch $pattern) { throw 'Unexpected skill metadata' }
+    $source = $front.Value + ([regex]::Replace($source, $pattern, ''))
+  }
+  [IO.File]::WriteAllText($file, $source, [Text.UTF8Encoding]::new($false))
+  Write-Host "  Codex 스킬 동기화 완료 (메타데이터와 agents 보존) -> $d" -ForegroundColor Green
 }
 Write-Host "동기화 완료. 정본 = $root" -ForegroundColor Cyan

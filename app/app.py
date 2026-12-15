@@ -11,6 +11,8 @@ GUI는 CustomTkinter(모던, 컴팩트 단일 열: 입력가이드 최상단 + �
 import os
 import sys
 import traceback
+import tempfile
+from pathlib import Path
 
 import excel_io
 
@@ -28,20 +30,41 @@ KFONT = "맑은 고딕"
 
 
 # ── 헤드리스 핵심 (GUI 없이 테스트 가능) ────────────────────────────────
-def run_generate(in_path, orient, theme, formats, out_dir=None, com="auto"):
-    """입력 엑셀 → 모델 → 선택 포맷별 파일 생성. 생성된 경로 리스트 반환.
-    com='auto': openpyxl 먼저, DRM/보호로 실패하면 Excel COM 자동 폴백. True=강제 COM."""
-    model = excel_io.read_model(in_path, orient, com=com)
-    out_dir = out_dir or os.path.dirname(os.path.abspath(in_path))
-    base = os.path.splitext(os.path.basename(in_path))[0]
+
+def read_source(path, orient, com=False, depth=None):
+    if Path(path).suffix.lower() in (".json", ".yaml", ".yml"):
+        return G.load_data(path)
+    return excel_io.read_model(path, orient, com=com, depth=depth)
+
+
+def export(model, orient, theme, formats, folder, base, style="corner"):
+    formats = list(dict.fromkeys(formats))
+    if not formats or not set(formats) <= {ext for _,ext in FORMATS}:
+        raise ValueError("출력 형식을 확인해 주세요.")
+    root = Path(folder)
+    root.mkdir(parents=True, exist_ok=True)
+    stem = f"{base}_{orient}_{theme}" + ("_band" if style == "band" else "")
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        for ext in formats:
+            G.generate(model, Path(tmp)/("table."+ext), orient, theme, style)
+        n = 1
+        while True:
+            name = stem if n == 1 else f"{stem}_{n}"
+            targets = [root / f"{name}.{ext}" for ext in formats]
+            if not any(path.exists() for path in targets):
+                break
+            n += 1
+        for ext, path in zip(formats, targets):
+            os.rename(Path(tmp)/("table."+ext), path)
+    return list(map(str, targets))
+
+
+def run_generate(in_path, orient, theme, formats, out_dir=None, com=False, style="corner", depth=None):
+    model = read_source(in_path, orient, com, depth)
+    base = Path(in_path).stem
     if base.lower() in ("입력양식", "template", "input"):
         base = "드릴다운표"
-    made = []
-    for ext in formats:
-        out = os.path.join(out_dir, f"{base}_{orient}_{theme}.{ext}")
-        G.generate(model, out, orient, theme)
-        made.append(out)
-    return made
+    return export(model, orient, theme, formats, out_dir or Path(in_path).absolute().parent, base, style)
 
 
 def _default_outdir():
@@ -66,17 +89,58 @@ def _asset_dir():
     return os.path.join(base, "assets")
 
 
-def run_generate_text(text, orient, theme, formats, out_dir=None):
-    """클립보드/붙여넣기 TSV → 모델 → 파일 생성(기본 저장 위치: 바탕화면)."""
-    model = excel_io.read_model_from_text(text, orient)
-    out_dir = out_dir or _default_outdir()
-    os.makedirs(out_dir, exist_ok=True)
-    made = []
-    for ext in formats:
-        out = os.path.join(out_dir, f"드릴다운표_{orient}_{theme}.{ext}")
-        G.generate(model, out, orient, theme)
-        made.append(out)
-    return made
+
+def run_generate_text(text, orient, theme, formats, out_dir=None, style="corner", depth=None):
+    model = excel_io.read_model_from_text(text, orient, depth)
+    return export(model, orient, theme, formats, out_dir or _default_outdir(), "드릴다운표", style)
+
+
+def preview(parent, grid, formats, model):
+    from tkinter import Toplevel, ttk
+    win = Toplevel(parent)
+    win.title("저장 전 확인")
+    win.geometry("900x520")
+    win.minsize(540, 320)
+    win.transient(parent)
+    ok = []
+    def accept():
+        ok.append(True)
+        win.destroy()
+    ttk.Label(win, text=f"전체 {grid.nr:,}행 × {grid.nc:,}열     |     {', '.join(formats)}",
+              font=(KFONT, 13, "bold")).pack(anchor="w", padx=18, pady=(16,6))
+    ttk.Label(win, text="처음 100행과 30열까지 표시합니다. 분류명, 값, 합계를 확인하세요.").pack(anchor="w", padx=18)
+    warnings = list(G.summary_differences(model))
+    if warnings:
+        from tkinter import messagebox
+        def show_differences():
+            note = "입력값을 유지합니다. 평균이나 단가처럼 합산하지 않는 지표인지 확인하세요."
+            messagebox.showinfo("합계 확인", note + "\n\n" + "\n".join(warnings[:15]), parent=win)
+        ttk.Button(win, text=f"입력값과 세부 합이 다른 항목 {len(warnings)}건 확인 (최대 15건 표시)",
+                   command=show_differences).pack(anchor="w", padx=18, pady=4)
+    bar = ttk.Frame(win)
+    bar.pack(side="bottom", fill="x", padx=18, pady=14)
+    ttk.Button(bar, text="저장 폴더 선택", command=accept).pack(side="right")
+    ttk.Button(bar, text="돌아가기", command=win.destroy).pack(side="right", padx=8)
+    frame = ttk.Frame(win)
+    frame.pack(fill="both", expand=True, padx=18, pady=10)
+    cols = list(range(1, min(grid.nc, 30)+1))
+    view = ttk.Treeview(frame, columns=list(map(str, cols)), show="headings")
+    for axis, side, fill in [("vertical", "right", "y"), ("horizontal", "bottom", "x")]:
+        scroll = ttk.Scrollbar(frame, orient=axis, command=getattr(view,fill+"view"))
+        scroll.pack(side=side, fill=fill)
+        view.configure(**{fill+"scrollcommand":scroll.set})
+    view.pack(fill="both", expand=True)
+    for c in cols:
+        view.heading(str(c), text=str(c))
+        view.column(str(c), width=125, stretch=False)
+    view.tag_configure("header", background="#17385c", foreground="white")
+    view.tag_configure("stripe", background="#eff5fc")
+    for r in range(1, min(grid.nr,100)+1):
+        values = [grid.g[r,c].text if (r,c) in grid.g else "" for c in cols]
+        view.insert("", "end", values=values, tags=("header" if r < grid.freeze[0] else "stripe" if r%2 else "",))
+    win.grab_set()
+    parent.wait_window(win)
+    return bool(ok)
 
 
 # ── 모던 GUI (CustomTkinter, 컴팩트: 입력가이드 최상단 + 방향/테마 호버 툴팁) ──
@@ -92,8 +156,8 @@ def launch_gui():
     ctk.set_default_color_theme("blue")
     app = ctk.CTk()
     app.title("드릴다운 표 생성기")
-    app.geometry("470x600")
-    app.minsize(450, 520)
+    app.geometry(f"510x{min(660, int(app.winfo_screenheight()*0.78))}")
+    app.minsize(450, 380)
     state = {"source": None}
 
     def f(size, weight="normal"):
@@ -131,7 +195,7 @@ def launch_gui():
         widget.bind("<Enter>", lambda e: tip_show(get_img, widget), add="+")
         widget.bind("<Leave>", tip_hide, add="+")
 
-    root = ctk.CTkFrame(app, fg_color="transparent")
+    root = ctk.CTkScrollableFrame(app, fg_color="transparent")
     root.pack(fill="both", expand=True, padx=10, pady=8)
 
     # 헤더
@@ -209,11 +273,11 @@ def launch_gui():
                   hover_color=("gray90", "gray25"), command=lambda: paste_clip()).pack(side="left", expand=True, fill="x", padx=(3, 0))
     brow2 = ctk.CTkFrame(root, fg_color="transparent")
     brow2.pack(fill="x", pady=(5, 0))
-    ctk.CTkButton(brow2, text="빈 양식 받기", height=28, font=f(11), fg_color="transparent", border_width=1,
+    ctk.CTkButton(brow2, text="예시 양식 받기", height=28, font=f(11), fg_color="transparent", border_width=1,
                   text_color=("gray35", "gray70"), border_color=("gray75", "gray35"),
                   hover_color=("gray92", "gray22"), width=110, command=lambda: make_tpl()).pack(side="left")
     com_var = ctk.BooleanVar(value=False)
-    ctk.CTkCheckBox(brow2, text="DRM·보호 파일", variable=com_var, font=f(11), fg_color=ACCENT,
+    ctk.CTkCheckBox(brow2, text="Excel로 열기 (보호 파일)", variable=com_var, font=f(11), fg_color=ACCENT,
                     hover_color=ACCENT_HOVER, checkbox_width=17, checkbox_height=17).pack(side="left", padx=10)
     file_lbl = ctk.CTkLabel(root, text="아직 선택 안 됨", font=f(11), text_color=("gray45", "gray55"),
                             anchor="w", wraplength=420, justify="left")
@@ -252,14 +316,24 @@ def launch_gui():
         ctk.CTkCheckBox(frow, text=label, variable=v, font=f(12), fg_color=ACCENT,
                         hover_color=ACCENT_HOVER, checkbox_width=18, checkbox_height=18).pack(side="left", padx=(0, 16))
 
+    options = ctk.CTkFrame(root, fg_color="transparent")
+    options.pack(fill="x", pady=(14,0))
+    ctk.CTkLabel(options, text="분류 열 수", font=f(12)).pack(side="left")
+    depth_menu = ctk.CTkOptionMenu(options, values=["자동"]+list("2345678"), width=90, font=f(12))
+    depth_menu.pack(side="left", padx=10)
+    band = ctk.BooleanVar(value=False)
+    ctk.CTkCheckBox(options, text="밴드형 (행, 컬러 또는 그레이)", variable=band,
+                    font=f(12), checkbox_width=18, checkbox_height=18).pack(side="left")
+    ctk.CTkLabel(root, text="숫자 코드나 문자 값이 있으면 값 열 앞의 분류 열 수를 지정하세요.",
+                 font=f(11), anchor="w").pack(fill="x", pady=(6,0))
     status = ctk.CTkLabel(root, text="", font=f(11), text_color=ACCENT, wraplength=420, justify="left")
     status.pack(fill="x", pady=(12, 6))
-    ctk.CTkButton(root, text="표 생성", height=44, font=f(15, "bold"), fg_color=ACCENT,
+    ctk.CTkButton(root, text="미리보기 후 저장", height=44, font=f(15, "bold"), fg_color=ACCENT,
                   hover_color=ACCENT_HOVER, command=lambda: go()).pack(fill="x", pady=(0, 4))
 
     # ── 콜백 (위젯 뒤에 정의; 버튼은 lambda 로 지연 호출) ──
     def pick_file(_=None):
-        p = filedialog.askopenfilename(filetypes=[("Excel", "*.xlsx")])
+        p = filedialog.askopenfilename(filetypes=[("표 데이터", "*.xlsx *.yaml *.yml *.json")])
         if not p:
             return
         state["source"] = ("file", p)
@@ -273,7 +347,7 @@ def launch_gui():
         excel_io.make_template(p)
         state["source"] = ("file", p)
         file_lbl.configure(text="✓ " + os.path.basename(p) + " (예시 채워짐)", text_color="#1a7f37")
-        messagebox.showinfo("입력양식 생성", "예시가 채워진 입력양식을 만들었습니다.\n그대로 [표 생성] 하거나, 열어서 데이터를 바꿔 저장하세요.")
+        messagebox.showinfo("입력양식 생성", "예시가 채워진 입력양식을 만들었습니다.\n그대로 [미리보기 후 저장] 하거나, 열어서 데이터를 바꿔 저장하세요.")
 
     def paste_clip():
         try:
@@ -285,7 +359,7 @@ def launch_gui():
             return
         state["source"] = ("text", txt)
         n = len([ln for ln in txt.splitlines() if ln.strip()])
-        file_lbl.configure(text=f"✓ 클립보드 {n}줄 불러옴 (바탕화면에 저장)", text_color="#1a7f37")
+        file_lbl.configure(text=f"✓ 클립보드 {n}줄 불러옴", text_color="#1a7f37")
 
     def go():
         if not state["source"]:
@@ -297,21 +371,33 @@ def launch_gui():
             return
         orient, theme = ORIENT_MAP[seg_orient.get()], THEME_MAP[seg_theme.get()]
         try:
-            status.configure(text="생성 중…", text_color=ACCENT)
+            status.configure(text="입력 확인 중", text_color=ACCENT)
             app.update_idletasks()
             kind, data = state["source"]
+            style = "band" if band.get() else "corner"
+            depth = None if depth_menu.get() == "자동" else int(depth_menu.get())
             if kind == "text":
-                made = run_generate_text(data, orient, theme, fmts)
+                model = excel_io.read_model_from_text(data, orient, depth)
             else:
-                made = run_generate(data, orient, theme, fmts,
-                                    com=(True if com_var.get() else "auto"))
-            status.configure(text="완료 · " + ", ".join(os.path.basename(m) for m in made),
+                model = read_source(data, orient, com_var.get(), depth)
+            grid = G.themed(G.layout(model, orient, style), theme)
+            status.configure(text="")
+            if not preview(app, grid, fmts, model):
+                return
+            folder = filedialog.askdirectory(title="저장 폴더 선택",
+                        initialdir=_default_outdir() if kind == "text" else os.path.dirname(data))
+            if not folder:
+                return
+            status.configure(text="파일을 만들고 있습니다.", text_color=ACCENT)
+            app.update_idletasks()
+            made = export(model, orient, theme, fmts, folder, "드릴다운표", style)
+            status.configure(text="저장 완료  " + ", ".join(os.path.basename(m) for m in made),
                              text_color="#1a7f37")
-            if messagebox.askyesno("완료", "표를 만들었습니다. 생성 폴더를 열까요?"):
-                os.startfile(os.path.dirname(made[0]))
+            if messagebox.askyesno("완료", "표를 저장했습니다. 폴더를 열까요?"):
+                os.startfile(folder)
         except Exception as e:
-            status.configure(text="오류: " + str(e), text_color="#cf222e")
-            messagebox.showerror("오류", f"{e}\n\n{traceback.format_exc()}")
+            status.configure(text="입력과 저장 위치를 확인하세요.", text_color="#cf222e")
+            messagebox.showerror("표를 만들 수 없습니다", str(e))
 
     def bind_seg_tips(seg, kind):
         for val, btn in getattr(seg, "_buttons_dict", {}).items():
@@ -393,13 +479,19 @@ def _cli(args):
     theme = args[2] if len(args) > 2 else "color"
     fmts = args[3].split(",") if len(args) > 3 else ["xlsx"]
     out_dir = args[4] if len(args) > 4 else None
-    for m in run_generate(in_path, orient, theme, fmts, out_dir):
+    for m in run_generate(in_path, orient, theme, fmts, out_dir, style=args[5] if len(args)>5 else "corner", depth=int(args[6]) if len(args)>6 else None):
         print("saved", m)
 
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    if a and a[0] == "--make-template":
+    if a and a[0] == "--check":
+        model = read_source(a[1], a[2])
+        grid = G.themed(G.layout(model, a[2], a[4] if len(a)>4 else "corner"), a[3] if len(a)>3 else "color")
+        for warning in G.summary_differences(model):
+            print("CHECK", warning)
+        print(f"OK {grid.nr} x {grid.nc}")
+    elif a and a[0] == "--make-template":
         excel_io.make_template(a[1] if len(a) > 1 else "입력양식.xlsx")
         print("template saved")
     elif a and a[0] == "--paste":

@@ -25,6 +25,12 @@ from __future__ import annotations
 import json
 import re
 import sys
+import os
+import math
+import tempfile
+from decimal import Decimal
+from pathlib import Path
+from zipfile import ZipFile
 
 # ── 팔레트 / 타이포 ───────────────────────────────────────────────────────────
 FONT = "맑은 고딕"
@@ -83,6 +89,8 @@ def themed(grid, theme):
     """color 테마 hex를 다른 테마로 변환(fill·color). 단계 채움 램프도 테마별로 재매핑. 'color'면 그대로."""
     if theme == "color":
         return grid
+    if theme not in THEME:
+        raise ValueError("테마는 color, grey, mono 중에서 선택하세요.")
     T = THEME[theme]
     if getattr(grid, "_style", "corner") == "band":      # band 스타일: 헤더/밴드/잎 전용 remap
         if T["band_hdr"] is None:                        # mono = 채움 없음 → 채움으로 구조를 만드는 band와 비호환
@@ -167,14 +175,18 @@ def _disp(value):
     if isinstance(value, str):
         mm = _PCT.match(value.strip())
         if mm:
-            f = float(value.strip()[:-1]) / 100.0
+            f = float(Decimal(value.strip()[:-1]) / 100)
             dec = len(mm.group(1)) if mm.group(1) else 0
             return f, ("0%" if dec == 0 else "0." + "0" * dec + "%"), value.strip(), "right"
         return value, None, value, ("right" if _looks_num(value) else "left")
     if isinstance(value, bool):
         return value, None, str(value), "left"
     if isinstance(value, (int, float)):
-        return value, "#,##0", f"{value:,}", "right"
+        places = max(0, -Decimal(str(value)).as_tuple().exponent)
+        fmt = "#,##0" + ("." + "#" * places if places else "")
+        if places > 15:
+            fmt = "General"
+        return value, fmt, f"{value:,}", "right"
     return value, None, ("" if value is None else str(value)), None
 
 
@@ -269,6 +281,7 @@ def _normalize_items(m):
         out.append({
             "label": it["label"],
             "summary": it.get("summary"),
+            "values": it.get("summary") if not it.get("details") else None,
             "children": [{"label": d["label"], "values": d["values"], "children": None, "summary": None}
                          for d in it.get("details", [])],
         })
@@ -674,10 +687,10 @@ def _build_both(grid, m):
         return data[ri][rd][ci][cd]
 
     def v_rd(ri, rd, ci, cd):
-        return sum(v_fine(ri, rd, ci, x) for x in cg_det[ci]) if cd is None else v_fine(ri, rd, ci, cd)
+        return numeric_sum(v_fine(ri, rd, ci, x) for x in cg_det[ci]) if cd is None else v_fine(ri, rd, ci, cd)
 
     def v_head(rgrp, ci, cd):
-        return sum(v_rd(rgrp["label"], rd, ci, cd) for rd in rgrp["details"])
+        return numeric_sum(v_rd(rgrp["label"], rd, ci, cd) for rd in rgrp["details"])
 
     r = r0
     row_blocks = []
@@ -742,11 +755,170 @@ _BUILDERS = {"row": _build_row, "column": _build_column, "both": _build_both}
 _DEFTITLE = {"row": "행기준 ㄱ자", "column": "열기준 ㄱ자", "both": "행+열 ㄱ자"}
 
 
+
+def numeric_sum(values):
+    total = sum(Decimal(str(x)) for x in values)
+    value = int(total) if total == total.to_integral_value() else float(total)
+    _number(value, "합계")
+    return value
+
+
+def _number(x, where):
+    if type(x) not in (int, float) or (isinstance(x, float) and not math.isfinite(x)):
+        raise ValueError(f"{where}에 유한한 숫자를 입력하세요. 값이 0이면 0을 적어 주세요.")
+    if x and (abs(x) < 2.23e-308 or abs(x) > 9.99e307 or len(Decimal(str(x)).normalize().as_tuple().digits) > 15):
+        raise ValueError(f"{where} 값이 Excel 정밀도 범위를 벗어납니다. 15자리 이내로 조정하거나 식별자는 문자열로 입력하세요.")
+
+
+def _text(x, where, required=True):
+    if not isinstance(x, str) or (required and not x.strip()):
+        raise ValueError(f"{where}에 텍스트가 필요합니다. 연도나 코드에는 따옴표를 쓰세요.")
+    if len(x) > 32767 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", x):
+        raise ValueError(f"{where}의 길이 또는 제어 문자를 확인하세요.")
+
+
+def _list(x, where):
+    if not isinstance(x, list) or not x:
+        raise ValueError(f"{where}에 항목을 하나 이상 입력하세요.")
+    return x
+
+
+def _keys(obj, expected, where):
+    if not isinstance(obj, dict):
+        raise ValueError(f"{where}에 키와 값이 필요합니다.")
+    for key in expected:
+        if key not in obj:
+            raise ValueError(f"{where}에서 {key!r} 항목이 빠졌습니다.")
+    for key in obj:
+        if key not in expected:
+            raise ValueError(f"{where}에 정의하지 않은 항목 {key!r}이 있습니다.")
+
+
+def _axis(groups, where):
+    result = {}
+    for i, group in enumerate(_list(groups, where), 1):
+        loc = f"{where}[{i}]"
+        _keys(group, {"label", "details"}, loc)
+        label = group["label"]
+        _text(label, loc)
+        if label in result:
+            raise ValueError(f"{loc} 그룹 중복: {label}")
+        details = _list(group["details"], loc)
+        for d in details:
+            _text(d, loc)
+        if len(set(details)) != len(details):
+            raise ValueError(f"{loc} 세부 항목 중복: {label}")
+        result[label] = dict.fromkeys(details)
+    return result
+
+
+def validate_model(m, orientation="row"):
+    if not isinstance(m, dict):
+        raise ValueError("입력 데이터가 비어 있거나 객체 형식이 아닙니다.")
+    for k in ("title", "unit", "corner_label"):
+        if m.get(k) is not None:
+            _text(m[k], k, False)
+    cross = {"row_groups", "col_groups", "data"}
+    if orientation == "both":
+        if not cross <= m.keys() or {"items", "nodes", "attributes"} & m.keys():
+            raise ValueError("교차표에는 row_groups, col_groups, data가 필요합니다.")
+        rows = _axis(m["row_groups"], "row_groups")
+        cols = _axis(m["col_groups"], "col_groups")
+        data = m["data"]
+        _keys(data, rows, "data")
+        for a, details in rows.items():
+            _keys(data[a], details, a)
+            for b in details:
+                line = data[a][b]
+                _keys(line, cols, f"{a}/{b}")
+                for c, sub in cols.items():
+                    _keys(line[c], sub, f"{a}/{b}/{c}")
+                    for d in sub:
+                        _number(line[c][d], f"{a}/{b}/{c}/{d}")
+        return
+    if len({"nodes", "items"} & m.keys()) != 1 or cross & m.keys():
+        raise ValueError("행 또는 열 기준은 items와 nodes 중 하나만 사용하세요.")
+    attrs = _list(m.get("attributes"), "attributes")
+    for label in attrs:
+        _text(label, "attributes")
+
+    def vector(v, loc):
+        if not isinstance(v, list) or len(v) != len(attrs):
+            raise ValueError(f"{loc} 값은 속성 수와 같은 {len(attrs)}개여야 합니다. 빈칸은 null로 표시하세요.")
+        for j, x in enumerate(v):
+            where = f"{loc} / {attrs[j]}({j+1})"
+            if isinstance(x, str):
+                _text(x, where, False)
+                if _PCT.fullmatch(x.strip()):
+                    _number(float(Decimal(x.strip()[:-1]) / 100), where)
+            elif x is not None and not isinstance(x, bool):
+                _number(x, where)
+
+    def walk(nodes, loc, depth):
+        if depth > 8:
+            raise ValueError(f"{loc} 계층은 최대 8단계까지 지원합니다.")
+        for i, n in enumerate(_list(nodes, loc), 1):
+            at = f"{loc}[{i}]"
+            if not isinstance(n, dict):
+                raise ValueError(f"{at}에 label과 값을 입력하세요.")
+            _text(n.get("label"), at)
+            at += " " + n["label"]
+            if "items" in m and depth == 1:
+                if n.get("values") is not None or "children" in n:
+                    raise ValueError(f"{at}에는 summary와 details를 사용하세요.")
+                if n.get("summary") is not None:
+                    vector(n["summary"], at)
+                if n.get("details", []) != [] or n.get("summary") is None:
+                    walk(n.get("details"), at + ".details", depth+1)
+            elif n.get("children") is not None:
+                if "items" in m or n.get("values") is not None or "details" in n:
+                    raise ValueError(f"{at} 그룹의 값은 nodes의 summary에 입력하세요.")
+                if n.get("summary") is not None:
+                    vector(n["summary"], at)
+                walk(n["children"], at + ".children", depth+1)
+            else:
+                if n.get("summary") is not None or "details" in n:
+                    raise ValueError(f"{at} 마지막 단계에는 values를 사용하세요.")
+                vector(n.get("values"), at)
+    key = "nodes" if "nodes" in m else "items"
+    walk(m[key], key, 1)
+    if m.get("level_labels") is not None:
+        labels = _list(m["level_labels"], "level_labels")
+        if len(labels) != _max_depth(_nodes_of(m)):
+            raise ValueError("단계명 개수와 실제 계층 깊이가 다릅니다. 분류 열 수를 확인하세요.")
+        for label in labels:
+            _text(label, "level_labels", False)
+
+
+def summary_differences(model):
+    """Advisory only. Some columns are intentionally non-additive."""
+    if "row_groups" in model:
+        return
+    def visit(nodes, prefix):
+        for node in nodes:
+            children = node.get("children")
+            if not children:
+                continue
+            name = prefix + node["label"]
+            for j, given in enumerate(node.get("summary") or []):
+                if type(given) not in (int, float):
+                    continue
+                values = [(child.get("summary") if child.get("children") else child.get("values"))
+                          for child in children]
+                if all(v and type(v[j]) in (int,float) for v in values):
+                    total = sum(Decimal(str(v[j])) for v in values)
+                    if Decimal(str(given)) != total:
+                        yield f"{name} / {model['attributes'][j]}  입력 {given:,}, 세부 합 {total:,}"
+            yield from visit(children, name + " / ")
+    yield from visit(_nodes_of(model), "")
+
+
 def layout(model, orientation="row", style="corner") -> Grid:
     if orientation not in _BUILDERS:
         raise ValueError("orientation must be 'row', 'column' or 'both'")
     if style not in ("corner", "band"):
         raise ValueError("style must be 'corner' (v14 ㄱ자) or 'band' (실셀 밴드)")
+    validate_model(model, orientation)
     grid = Grid()
     if style == "band":
         if orientation != "row":
@@ -819,12 +991,21 @@ def render_xlsx(grid, ws, *, grid_color=C_GRID, heavy_color=C_HEAVY):
     from openpyxl.utils import get_column_letter
     side = {THIN: Side(style="thin", color=grid_color), HEAVY: Side(style="medium", color=heavy_color)}
     ws.sheet_view.showGridLines = False
+    import unicodedata
+    widths = grid.widths.copy()
+    merged = {(r,c) for r,c,_,_ in grid.merges}
     for (r, c), cell in grid.g.items():
+        if cell.text and (r,c) not in merged:
+            units = max(sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in line)
+                        for line in cell.text.split("\n"))
+            widths[c] = max(widths.get(c, 0), min(60, units + 3 + cell.indent*2))
         x = ws.cell(r, c)
         if cell.value is not None:
             x.value = cell.value
         elif cell.text:
             x.value = cell.text
+        if isinstance(x.value, str):
+            x.data_type = "s"
         if cell.numfmt:
             x.number_format = cell.numfmt
         x.font = Font(name=FONT, bold=cell.bold, size=cell.size, color=cell.color)
@@ -832,12 +1013,12 @@ def render_xlsx(grid, ws, *, grid_color=C_GRID, heavy_color=C_HEAVY):
             x.fill = PatternFill("solid", fgColor=cell.fill)
         if cell.halign or cell.valign:
             x.alignment = Alignment(horizontal=cell.halign, vertical=cell.valign or "center",
-                                    indent=cell.indent, wrap_text=cell.wrap)
+                                    indent=cell.indent, wrap_text=cell.wrap or "\n" in cell.text or len(cell.text)>28)
         x.border = Border(top=side.get(cell.top), left=side.get(cell.left),
                           right=side.get(cell.right), bottom=side.get(cell.bottom))
     for (r1, c1, r2, c2) in grid.merges:
         ws.merge_cells(start_row=r1, start_column=c1, end_row=r2, end_column=c2)
-    for c, w in grid.widths.items():
+    for c, w in widths.items():
         ws.column_dimensions[get_column_letter(c)].width = w
     for r, h in grid.heights.items():
         ws.row_dimensions[r].height = h
@@ -855,6 +1036,8 @@ def render_xlsx(grid, ws, *, grid_color=C_GRID, heavy_color=C_HEAVY):
 
 def build_workbook(variants, path, theme="color", style="corner"):
     from openpyxl import Workbook
+    if theme not in THEME:
+        raise ValueError("테마는 color, grey, mono 중에서 선택하세요.")
     T = THEME[theme]
     wb = Workbook()
     wb.remove(wb.active)
@@ -872,6 +1055,8 @@ def build_xlsx(model, path, orientation="row", theme="color", style="corner"):
 
 
 def add_sheet(wb, model, orientation="row", title=None, theme="color", style="corner"):
+    if theme not in THEME:
+        raise ValueError("테마는 color, grey, mono 중에서 선택하세요.")
     T = THEME[theme]
     ws = wb.create_sheet(title or ("행기준 밴드" if style == "band" else _DEFTITLE[orientation]))
     render_xlsx(themed(layout(model, orientation, style), theme), ws, grid_color=T["grid"], heavy_color=T["heavy"])
@@ -879,6 +1064,19 @@ def add_sheet(wb, model, orientation="row", title=None, theme="color", style="co
 
 
 # ── 렌더러: Word ──────────────────────────────────────────────────────────────
+def _office_widths(grid):
+    import unicodedata
+    merged = {(r,c) for r,c,_,_ in grid.merges + grid.soft_merges}
+    widths = {c: 0.51 for c in range(1, grid.nc+1)}
+    for (r,c), cell in grid.g.items():
+        if (r,c) in merged or not cell.text:
+            continue
+        units = max(sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in line)
+                    for line in cell.text.split("\n"))
+        widths[c] = max(widths[c], min(5.8, 0.18 + units*0.092*cell.size/10))
+    return widths
+
+
 def render_docx(grid, doc, *, grid_color=C_GRID, heavy_color=C_HEAVY):
     from docx.enum.table import WD_ALIGN_VERTICAL
     from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -910,6 +1108,8 @@ def render_docx(grid, doc, *, grid_color=C_GRID, heavy_color=C_HEAVY):
             else:
                 el.set(qn("w:val"), "nil")
 
+    if grid.nc > 63:
+        raise ValueError("Word 표는 최대 63열입니다. Excel을 선택하세요.")
     rec = reconcile(grid)
     tbl = doc.add_table(rows=grid.nr, cols=grid.nc)
     tbl.allow_autofit = False
@@ -936,14 +1136,18 @@ def render_docx(grid, doc, *, grid_color=C_GRID, heavy_color=C_HEAVY):
             for r in range(r1, r2 + 1):
                 tbl.cell(r - 1, c1 - 1).merge(tbl.cell(r - 1, c2 - 1))
 
+    cells = [row.cells for row in tbl.rows]
     for r in range(1, grid.nr + 1):
+        if grid.freeze and r < grid.freeze[0]:
+            tbl.rows[r-1]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
         for c in range(1, grid.nc + 1):
             if (r, c) in covered:
                 continue
             cell = grid.g.get((r, c)) or GCell()
-            tc = tbl.cell(r - 1, c - 1)
+            tc = cells[r-1][c-1]
             tc.vertical_alignment = WD_ALIGN_VERTICAL.TOP if cell.valign == "top" else WD_ALIGN_VERTICAL.CENTER
             para = tc.paragraphs[0]
+            para.paragraph_format.line_spacing = 1.0
             para.paragraph_format.space_after = Pt(0)
             para.paragraph_format.space_before = Pt(0)
             if cell.halign:
@@ -977,26 +1181,45 @@ def render_docx(grid, doc, *, grid_color=C_GRID, heavy_color=C_HEAVY):
                     if b == HEAVY and r < grid.nr and not _is_dark((gg((r + 1, c)) or GCell()).fill):
                         b = None
                 borders(tc, {"top": t, "left": l, "right": rt, "bottom": b})
-            tc._tc.get_or_add_tcPr().append(OxmlElement("w:noWrap"))   # 숫자 한 줄 유지
+            if cell.numfmt:
+                tc._tc.get_or_add_tcPr().append(OxmlElement("w:noWrap"))
 
     sec = doc.sections[-1]
+    from docx.enum.section import WD_ORIENT
+    raw = _office_widths(grid)
+    need = sum(raw.values())
+    if need > 7.0:
+        sec.orientation = WD_ORIENT.LANDSCAPE
+        if need > 10.4:
+            sec.page_width, sec.page_height = Inches(16.54), Inches(11.69)
+        elif sec.page_width < Inches(11.69):
+            sec.page_width, sec.page_height = Inches(11.69), Inches(8.27)
     usable_in = (sec.page_width - sec.left_margin - sec.right_margin) / 914400
-    raw = {c: grid.widths.get(c, 8.43) * 0.092 for c in range(1, grid.nc + 1)}
-    scale = min(1.0, usable_in / sum(raw.values())) if raw else 1.0
+    ideal = {c: max(w, grid.widths.get(c,8.43)*0.092) for c,w in raw.items()}
+    slack = sum(ideal.values()) - need
+    fraction = min(1, max(0, usable_in-need)/slack) if slack > 0 else 0
+    raw = {c: w + fraction*(ideal[c]-w) for c,w in raw.items()}
+    scale = min(1.0, usable_in / sum(raw.values()))
     for c in range(1, grid.nc + 1):
         w = Inches(raw[c] * scale)
         for r in range(grid.nr):
-            tbl.cell(r, c - 1).width = w
+            if (r+1, c) not in covered:
+                end = lead_region.get((r+1, c), (0,0,0,c))[3]
+                cells[r][c-1].width = Inches(sum(raw[j] for j in range(c, end+1)) * scale)
+        tbl.columns[c-1].width = w
     return tbl
 
 
 def build_docx(variants, path, theme="color", style="corner"):
     from docx import Document
     from docx.shared import Inches
+    if theme not in THEME:
+        raise ValueError("테마는 color, grey, mono 중에서 선택하세요.")
     T = THEME[theme]
     doc = Document()
     sec = doc.sections[0]
     sec.left_margin = sec.right_margin = Inches(0.6)
+    sec.top_margin = sec.bottom_margin = Inches(0.55)
     for i, v in enumerate(variants):
         model, orient = v[0], v[1]
         render_docx(themed(layout(model, orient, style), theme), doc, grid_color=T["grid"], heavy_color=T["heavy"])
@@ -1016,9 +1239,9 @@ def render_pptx(grid, slide, *, left_in=0.4, top_in=0.4, max_w_in=12.5, row_h_in
     span, covered = _merge_maps(grid.merges + grid.soft_merges)
     rec = reconcile(grid)
 
-    col_in = {}
+    col_in = _office_widths(grid)
     for c in range(1, grid.nc + 1):
-        col_in[c] = max(0.5, grid.widths.get(c, 8.43) * 0.095)
+        col_in[c] = max(col_in[c], grid.widths.get(c, 8.43) * 0.095)
     total = sum(col_in.values())
     if total > max_w_in:
         s = max_w_in / total
@@ -1078,7 +1301,7 @@ def render_pptx(grid, slide, *, left_in=0.4, top_in=0.4, max_w_in=12.5, row_h_in
             if (r, c) in covered:
                 continue
             cell = grid.g.get((r, c)) or GCell()
-            tc = tbl.cell(r - 1, c - 1)
+            tc = tbl.cell(r-1, c-1)
             tc.margin_left = tc.margin_right = Inches(0.04)
             tc.margin_top = tc.margin_bottom = Inches(0.01)
             tc.vertical_anchor = MSO_ANCHOR.TOP if cell.valign == "top" else MSO_ANCHOR.MIDDLE
@@ -1102,9 +1325,44 @@ def render_pptx(grid, slide, *, left_in=0.4, top_in=0.4, max_w_in=12.5, row_h_in
     return gf
 
 
+
+def _pages(grid, orientation):
+    """Repeat headers and carry ancestor labels without duplicating amounts."""
+    first = grid.freeze[0]
+    if grid.nc > 22:
+        raise ValueError("PowerPoint에서 읽기에는 열이 너무 많습니다. 열을 22개 이하로 줄이거나 Excel을 선택하세요.")
+    context = {}
+    for start in range(first, grid.nr + 1, 20 - first + 1):
+        end = min(grid.nr, start + 20 - first)
+        page = Grid()
+        page.widths = grid.widths
+        rows = list(range(1, first)) + list(range(start, end+1))
+        page.nr, page.nc = len(rows), grid.nc
+        for i, r in enumerate(rows, 1):
+            for c in range(1, grid.nc+1):
+                if (r,c) in grid.g:
+                    page.g[i,c] = grid.g[r,c]
+            if r < first or orientation == "column":
+                continue
+            for c in range(1, grid.nc+1):
+                cell = grid.g.get((r,c))
+                if cell and cell.text:
+                    context = {k:v for k,v in context.items() if k < c}
+                    if r == start:
+                        for k,v in context.items():
+                            page.g[i,k] = v
+                    context[c] = cell
+                    break
+        page.merges = [m for m in grid.merges if m[2] < first]
+        page.soft_merges = [m for m in grid.soft_merges if m[2] < first]
+        yield page
+
+
 def build_pptx(variants, path, theme="color", style="corner"):
     from pptx import Presentation
     from pptx.util import Inches
+    if theme not in THEME:
+        raise ValueError("테마는 color, grey, mono 중에서 선택하세요.")
     T = THEME[theme]
     prs = Presentation()
     prs.slide_width = Inches(13.333)
@@ -1112,8 +1370,10 @@ def build_pptx(variants, path, theme="color", style="corner"):
     blank = prs.slide_layouts[6]
     for v in variants:
         model, orient = v[0], v[1]
-        slide = prs.slides.add_slide(blank)
-        render_pptx(themed(layout(model, orient, style), theme), slide, grid_color=T["grid"], heavy_color=T["heavy"])
+        grid = themed(layout(model, orient, style), theme)
+        for page in _pages(grid, orient):
+            slide = prs.slides.add_slide(blank)
+            render_pptx(page, slide, grid_color=T["grid"], heavy_color=T["heavy"])
     prs.save(path)
     return path
 
@@ -1174,30 +1434,60 @@ _VARIANTS = [(SAMPLE, "row"), (SAMPLE, "column"), (SAMPLE_2D, "both")]
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
+
+def _unique(pairs):
+    result = {}
+    for k, v in pairs:
+        if not isinstance(k, str):
+            raise ValueError(f"키 {k!r}에 따옴표를 쓰세요.")
+        if k in result:
+            raise ValueError(f"중복 키: {k}")
+        result[k] = v
+    return result
+
+
 def load_data(path):
-    """데이터 로드 — .yaml/.yml 은 YAML, 그 외 JSON."""
-    text = open(path, encoding="utf-8").read()
-    if path.lower().endswith((".yaml", ".yml")):
+    path = Path(path)
+    text = path.read_text(encoding="utf-8-sig")
+    if path.suffix.lower() in (".yaml", ".yml"):
         import yaml
-        return yaml.safe_load(text)
-    return json.loads(text)
+        class Loader(yaml.SafeLoader):
+            def construct_mapping(self, node, deep=False):
+                return _unique(self.construct_pairs(node, deep))
+        # Keep codes such as ON, NO, 001 and dates literal.
+        Loader.yaml_implicit_resolvers = {}
+        for tag, pattern, chars in [
+            ("null", r"^(?:~|null|Null|NULL|)$", "~nN"),
+            ("bool", r"^(?:true|false|True|False|TRUE|FALSE)$", "tfTF"),
+            ("int", r"^[-+]?(?:0|[1-9][0-9]*)$", "-+0123456789"),
+            ("float", r"^[-+]?(?:(?:[0-9]*\.[0-9]+|[0-9]+\.)(?:[eE][-+]?[0-9]+)?|[0-9]+[eE][-+]?[0-9]+|\.inf|\.Inf|\.INF|\.nan|\.NaN|\.NAN)$", "-+.0123456789"),
+        ]:
+            Loader.add_implicit_resolver("tag:yaml.org,2002:" + tag, re.compile(pattern), list(chars))
+        Loader.add_implicit_resolver("tag:yaml.org,2002:null", re.compile("^$"), [""])
+        return yaml.load(text, Loader)
+    return json.loads(text, object_pairs_hook=_unique)
 
 
 def generate(data, path, orientation="row", theme="color", style="corner"):
-    """단일 표 1개 생성 — 출력 확장자(.xlsx/.docx/.pptx)로 포맷 자동 판별."""
-    ext = path.rsplit(".", 1)[-1].lower()
-    if ext == "xlsx":
-        build_xlsx(data, path, orientation, theme, style)
-    elif ext == "docx":
-        build_docx([(data, orientation)], path, theme, style)
-    elif ext == "pptx":
-        build_pptx([(data, orientation)], path, theme, style)
-    else:
-        raise ValueError("출력 확장자는 .xlsx / .docx / .pptx 중 하나여야 합니다")
+    target = Path(path)
+    ext = target.suffix.lower()
+    builders = {".xlsx": build_workbook, ".docx": build_docx, ".pptx": build_pptx}
+    if ext not in builders:
+        raise ValueError("출력 확장자는 .xlsx / .docx / .pptx 중 하나여야 합니다.")
+    if orientation not in _BUILDERS:
+        raise ValueError("방향은 row, column, both 중에서 선택하세요.")
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        tmp = Path(folder) / ("output" + ext)
+        builders[ext]([(data, orientation)], tmp, theme, style)
+        with ZipFile(tmp) as archive:
+            if archive.testzip() or "[Content_Types].xml" not in archive.namelist():
+                raise ValueError("파일 검증에 실패했습니다.")
+        os.replace(tmp, target)
     return path
 
 
 _USAGE = ("drilldown-table CLI\n"
+          "  py drilldown_table.py --check DATA [orient] [theme] [style]\n"
           "  py drilldown_table.py DATA OUT [orient] [theme] [style]\n"
           "    DATA   : data file (.json or .yaml)\n"
           "    OUT    : output (.xlsx | .docx | .pptx -- format from extension)\n"
@@ -1213,10 +1503,20 @@ if __name__ == "__main__":
     a = sys.argv[1:]
     if a and a[0] in ("-h", "--help"):
         print(_USAGE)
-    elif len(a) >= 2:
+    elif a and a[0] == "--check" and len(a) in (2,3,4,5):
+        model = load_data(a[1])
+        grid = themed(layout(model, a[2] if len(a)>2 else "row", a[4] if len(a)>4 else "corner"), a[3] if len(a)>3 else "color")
+        for warning in summary_differences(model):
+            print("CHECK", warning)
+        print(f"OK {grid.nr} x {grid.nc}")
+    elif a and not 2 <= len(a) <= 5:
+        sys.exit(_USAGE)
+    elif a:
         orient = a[2] if len(a) > 2 else "row"
         theme = a[3] if len(a) > 3 else "color"
         style = a[4] if len(a) > 4 else "corner"
+        if Path(a[0]).resolve() == Path(a[1]).resolve():
+            sys.exit("입력 파일과 출력 파일을 구분하세요.")
         generate(load_data(a[0]), a[1], orient, theme, style)
         print(f"saved {a[1]}  (orient={orient}, theme={theme}, style={style})")
     else:

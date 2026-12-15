@@ -1,3 +1,7 @@
+mod band;
+mod check;
+mod input;
+mod slides;
 use serde::Serialize;
 use serde_json::{json, Map, Number, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -105,6 +109,8 @@ struct GCell {
     halign: Option<String>,
     indent: usize,
     wrap: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    top_align: bool,
     color: String,
     top: Option<String>,
     left: Option<String>,
@@ -124,6 +130,7 @@ impl Default for GCell {
             halign: None,
             indent: 0,
             wrap: false,
+            top_align: false,
             color: C_TEXT.to_string(),
             top: None,
             left: None,
@@ -258,7 +265,11 @@ fn normalize_items(m: &Value) -> Result<Vec<Node>, Box<dyn Error>> {
         out.push(Node {
             label: label(it)?,
             summary: opt_array(it, "summary"),
-            values: None,
+            values: if children.is_empty() {
+                opt_array(it, "summary")
+            } else {
+                None
+            },
             children,
         });
     }
@@ -294,7 +305,13 @@ fn max_depth(nodes: &[Node]) -> usize {
 fn tree_size(nodes: &[Node]) -> usize {
     nodes
         .iter()
-        .map(|n| 1 + if n.children.is_empty() { 0 } else { tree_size(&n.children) })
+        .map(|n| {
+            1 + if n.children.is_empty() {
+                0
+            } else {
+                tree_size(&n.children)
+            }
+        })
         .sum()
 }
 
@@ -304,7 +321,9 @@ fn looks_num(v: &str) -> bool {
 }
 
 fn value_number(v: f64) -> Value {
-    Number::from_f64(v).map(Value::Number).unwrap_or(Value::Null)
+    Number::from_f64(v)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
 }
 
 fn comma_int(s: &str) -> String {
@@ -327,6 +346,9 @@ fn comma_int(s: &str) -> String {
 
 fn comma_number(n: &Number) -> String {
     let s = n.to_string();
+    if s.contains(['e', 'E']) {
+        return s;
+    }
     if let Some((intp, frac)) = s.split_once('.') {
         format!("{}.{}", comma_int(intp), frac)
     } else {
@@ -338,19 +360,13 @@ fn disp(value: &Value) -> (Option<Value>, Option<String>, String, Option<String>
     match value {
         Value::String(s) => {
             let trimmed = s.trim();
-            if let Some(num) = trimmed.strip_suffix('%') {
-                let body = num.trim();
-                let valid = {
-                    let mut chars = body.chars();
-                    let first_ok = matches!(chars.next(), Some('-') | Some('0'..='9'));
-                    first_ok && body.parse::<f64>().is_ok()
-                };
-                if valid && !body.is_empty() {
+            if let Some(body) = check::percentage(trimmed) {
+                {
                     let dec = body
                         .split_once('.')
                         .map(|(_, frac)| frac.chars().count())
                         .unwrap_or(0);
-                    let f = body.parse::<f64>().unwrap_or(0.0) / 100.0;
+                    let f = format!("{body}e-2").parse::<f64>().unwrap();
                     let fmt = if dec == 0 {
                         "0%".to_string()
                     } else {
@@ -379,7 +395,16 @@ fn disp(value: &Value) -> (Option<Value>, Option<String>, String, Option<String>
         ),
         Value::Number(n) => (
             Some(Value::Number(n.clone())),
-            Some("#,##0".to_string()),
+            Some({
+                let places = check::decimal(value).as_bigint_and_exponent().1;
+                if places > 15 {
+                    "General".into()
+                } else if places > 0 {
+                    format!("#,##0.{}", "#".repeat(places as usize))
+                } else {
+                    "#,##0".into()
+                }
+            }),
             comma_number(n),
             Some("right".to_string()),
         ),
@@ -630,9 +655,7 @@ fn build_row(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>> {
             style(c, true, 10, C_WHITE, Some(C_NAVY), Some(A_LEFT));
         }
     } else {
-        let corner = obj(m, "corner_label")
-            .map(py_str)
-            .unwrap_or_default();
+        let corner = obj(m, "corner_label").map(py_str).unwrap_or_default();
         let c = lbl_str(grid, hdr, c0, Some(&corner));
         style(c, true, 10, C_WHITE, Some(C_NAVY), Some(A_LEFT));
         for d in 1..depth {
@@ -710,17 +733,7 @@ fn build_row(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>> {
         flat.push((level, r0, *cur_r - 1, is_grp));
     }
     for n in &nodes {
-        emit(
-            grid,
-            n,
-            0,
-            depth,
-            a_len,
-            c0,
-            c_at0,
-            &mut cur_r,
-            &mut flat,
-        );
+        emit(grid, n, 0, depth, a_len, c0, c_at0, &mut cur_r, &mut flat);
     }
     let last = cur_r - 1;
 
@@ -801,9 +814,7 @@ fn build_column_ndepth(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>>
         }
     } else {
         merge(grid, r0, c_albl, r0 + depth - 1, c_albl);
-        let corner = obj(m, "corner_label")
-            .map(py_str)
-            .unwrap_or_default();
+        let corner = obj(m, "corner_label").map(py_str).unwrap_or_default();
         let c = lbl_str(grid, r0, c_albl, Some(&corner));
         style(c, true, 10, C_WHITE, Some(C_NAVY), Some(A_CENTER));
     }
@@ -882,30 +893,14 @@ fn build_column_ndepth(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>>
         flat.push((level, c0, c1, is_grp));
     }
     for n in &nodes {
-        emit(
-            grid,
-            n,
-            0,
-            depth,
-            a_len,
-            r0,
-            r_data0,
-            &mut cur_c,
-            &mut flat,
-        );
+        emit(grid, n, 0, depth, a_len, r0, r_data0, &mut cur_c, &mut flat);
     }
     let last_c = cur_c - 1;
 
     grid_borders(grid, r0, c_albl, last_r, last_c);
     outer(grid, r0, c_albl, last_r, last_c);
     for cc in c_albl..=last_c {
-        edges(
-            grid.cell(r0 + depth - 1, cc),
-            None,
-            None,
-            None,
-            Some(HEAVY),
-        );
+        edges(grid.cell(r0 + depth - 1, cc), None, None, None, Some(HEAVY));
     }
     for (level, c0, _c1, is_grp) in &flat {
         if *level < depth - 1 {
@@ -950,7 +945,7 @@ fn build_column_2level(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>>
     let c_albl = 1;
     let mut total = 1;
     for it in arr(m, "items")? {
-        let summary_count = if obj(it, "summary").is_some() { 1 } else { 0 };
+        let summary_count = if !it["summary"].is_null() { 1 } else { 0 };
         let details_count = obj(it, "details")
             .and_then(|x| x.as_array())
             .map(|x| x.len())
@@ -963,9 +958,7 @@ fn build_column_2level(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>>
     let r_data0 = r + 2;
 
     merge(grid, r_item, c_albl, r_sub, c_albl);
-    let corner = obj(m, "corner_label")
-        .map(py_str)
-        .unwrap_or_default();
+    let corner = obj(m, "corner_label").map(py_str).unwrap_or_default();
     let c = lbl_str(grid, r_item, c_albl, Some(&corner));
     style(c, true, 10, C_WHITE, Some(C_NAVY), Some(A_CENTER));
 
@@ -975,7 +968,14 @@ fn build_column_2level(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>>
         let c0 = c;
         let summ = opt_array(it, "summary");
         if let Some(summ_vals) = &summ {
-            style(grid.cell(r_sub, c), false, 10, C_TEXT, Some(HEAD_FILL), None);
+            style(
+                grid.cell(r_sub, c),
+                false,
+                10,
+                C_TEXT,
+                Some(HEAD_FILL),
+                None,
+            );
             for (i, v) in summ_vals.iter().enumerate() {
                 let cell = grid.cell(r_data0 + i, c);
                 fmt_cell(cell, v);
@@ -989,7 +989,11 @@ fn build_column_2level(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>>
                 let dlabel = label(d)?;
                 let cell = lbl_str(grid, r_sub, c, Some(&dlabel));
                 style(cell, false, 10, C_MUTE, Some(SUB_FILL), Some(A_CENTER));
-                for (i, v) in opt_array(d, "values").unwrap_or_default().iter().enumerate() {
+                for (i, v) in opt_array(d, "values")
+                    .unwrap_or_default()
+                    .iter()
+                    .enumerate()
+                {
                     let cell = grid.cell(r_data0 + i, c);
                     fmt_cell(cell, v);
                     style(cell, false, 10, C_TEXT, Some(SUB_FILL), None);
@@ -1000,7 +1004,11 @@ fn build_column_2level(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>>
         let c1 = c - 1;
         let it_label = label(it)?;
         for cc in c0..=c1 {
-            let text = if cc == c0 { Some(it_label.as_str()) } else { None };
+            let text = if cc == c0 {
+                Some(it_label.as_str())
+            } else {
+                None
+            };
             let cell = lbl_str(grid, r_item, cc, text);
             style(
                 cell,
@@ -1076,28 +1084,8 @@ fn map_get<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     Some(cur)
 }
 
-fn num_value(v: &Value) -> f64 {
-    match v {
-        Value::Number(n) => n.as_f64().unwrap_or(0.0),
-        Value::String(s) => s.parse::<f64>().unwrap_or(0.0),
-        Value::Bool(b) => {
-            if *b {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        _ => 0.0,
-    }
-}
-
 fn sum_values(vals: impl Iterator<Item = Value>) -> Value {
-    let sum: f64 = vals.map(|v| num_value(&v)).sum();
-    if (sum.fract()).abs() < 1e-9 {
-        Value::Number(Number::from(sum as i64))
-    } else {
-        value_number(sum)
-    }
+    check::total(vals)
 }
 
 fn build_both(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>> {
@@ -1112,7 +1100,10 @@ fn build_both(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>> {
     }
     let c_grp = 1;
     let c_det = 2;
-    let ncol = 2 + cg.iter().map(|c| 1 + arr(c, "details").map(|x| x.len()).unwrap_or(0)).sum::<usize>();
+    let ncol = 2 + cg
+        .iter()
+        .map(|c| 1 + arr(c, "details").map(|x| x.len()).unwrap_or(0))
+        .sum::<usize>();
     let r = titles(grid, m, 1, ncol);
     let r_citem = r;
     let r_csub = r + 1;
@@ -1135,9 +1126,7 @@ fn build_both(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>> {
     let last_c = c - 1;
 
     merge(grid, r_citem, c_grp, r_csub, c_det);
-    let corner = obj(m, "corner_label")
-        .map(py_str)
-        .unwrap_or_default();
+    let corner = obj(m, "corner_label").map(py_str).unwrap_or_default();
     let cell = lbl_str(grid, r_citem, c_grp, Some(&corner));
     style(cell, true, 10, C_WHITE, Some(C_NAVY), Some(A_CENTER));
 
@@ -1166,7 +1155,9 @@ fn build_both(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>> {
     }
 
     let v_fine = |ri: &str, rd: &str, ci: &str, cd: &str| -> Value {
-        map_get(data, &[ri, rd, ci, cd]).cloned().unwrap_or(Value::Null)
+        map_get(data, &[ri, rd, ci, cd])
+            .cloned()
+            .unwrap_or(Value::Null)
     };
     let v_rd = |ri: &str, rd: &str, ci: &str, cd: &Option<String>| -> Value {
         if let Some(cd) = cd {
@@ -1195,16 +1186,10 @@ fn build_both(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>> {
         let rlabel = label(rgrp)?;
         let cell = lbl_str(grid, r, c_grp, Some(&rlabel));
         style(cell, true, 10, C_TEXT, Some(HEAD_FILL), Some(A_LEFT));
-        style(
-            grid.cell(r, c_det),
-            true,
-            10,
-            C_TEXT,
-            Some(HEAD_FILL),
-            None,
-        );
+        style(grid.cell(r, c_det), true, 10, C_TEXT, Some(HEAD_FILL), None);
         for (cidx, ci, cd) in &ccols {
             let v = v_head(rgrp, ci, cd)?;
+            check::number(&v, "합계")?;
             let cell = grid.cell(r, *cidx);
             fmt_cell(cell, &v);
             style(cell, true, 10, C_TEXT, Some(HEAD_FILL), None);
@@ -1225,6 +1210,7 @@ fn build_both(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>> {
             style(cell, false, 10, C_MUTE, Some(SUB_FILL), Some(A_LEFT_IND));
             for (cidx, ci, cd) in &ccols {
                 let v = v_rd(&rlabel, &rd_s, ci, cd);
+                check::number(&v, "합계")?;
                 let cell = grid.cell(r, *cidx);
                 fmt_cell(cell, &v);
                 style(cell, false, 10, C_TEXT, Some(SUB_FILL), None);
@@ -1295,6 +1281,13 @@ fn build_both(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>> {
 }
 
 fn layout(model: &Value, orientation: &str) -> Result<Grid, Box<dyn Error>> {
+    let mut normalized = model.clone();
+    for k in ["title", "unit", "corner_label"] {
+        if normalized[k].is_null() {
+            normalized.as_object_mut().unwrap().remove(k);
+        }
+    }
+    let model = &normalized;
     let mut grid = Grid::new();
     match orientation {
         "row" => build_row(&mut grid, model)?,
@@ -1335,7 +1328,15 @@ fn dump_ir(grid: &Grid) -> Value {
     })
 }
 
-type RecMap = BTreeMap<(usize, usize), (Option<String>, Option<String>, Option<String>, Option<String>)>;
+type RecMap = BTreeMap<
+    (usize, usize),
+    (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ),
+>;
 
 fn weight(v: &Option<String>) -> usize {
     match v.as_deref() {
@@ -1383,7 +1384,12 @@ fn region_border(
     c1: usize,
     r2: usize,
     c2: usize,
-) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     let none = (None, None, None, None);
     let tl = rec.get(&(r1, c1)).unwrap_or(&none);
     let tr = rec.get(&(r1, c2)).unwrap_or(&none);
@@ -1406,10 +1412,11 @@ fn is_dark(hexcolor: &Option<String>) -> bool {
 
 fn load_data(path: &str) -> Result<Value, Box<dyn Error>> {
     let text = fs::read_to_string(path)?;
+    let text = text.trim_start_matches('\u{feff}');
     if path.to_lowercase().ends_with(".yaml") || path.to_lowercase().ends_with(".yml") {
-        Ok(serde_yaml::from_str(&text)?)
+        Ok(serde_yaml::from_str::<check::Unique>(text)?.0)
     } else {
-        Ok(serde_json::from_str(&text)?)
+        Ok(serde_json::from_str::<check::Unique>(text)?.0)
     }
 }
 
@@ -1447,11 +1454,18 @@ fn xl_cell_format(cell: &GCell) -> rust_xlsxwriter::Format {
         f = f.set_bold();
     }
     if let Some(fill) = &cell.fill {
-        f = f.set_background_color(xl_rgb(fill)).set_pattern(FormatPattern::Solid);
+        f = f
+            .set_background_color(xl_rgb(fill))
+            .set_pattern(FormatPattern::Solid);
     }
     if let Some(nf) = &cell.numfmt {
         f = f.set_num_format(nf);
     }
+    f = f.set_align(if cell.top_align {
+        FormatAlign::Top
+    } else {
+        FormatAlign::VerticalCenter
+    });
     if let Some(h) = &cell.halign {
         f = match h.as_str() {
             "left" => f.set_align(FormatAlign::Left),
@@ -1459,13 +1473,16 @@ fn xl_cell_format(cell: &GCell) -> rust_xlsxwriter::Format {
             "right" => f.set_align(FormatAlign::Right),
             _ => f,
         };
-        f = f.set_align(FormatAlign::VerticalCenter);
+
         if cell.indent > 0 {
             f = f.set_indent(cell.indent as u8);
         }
         if cell.wrap {
             f = f.set_text_wrap();
         }
+    }
+    if cell.text.contains('\n') || cell.text.chars().count() > 28 {
+        f = f.set_text_wrap()
     }
     f
 }
@@ -1511,11 +1528,39 @@ fn render_xlsx(grid: &Grid, path: &str, t: &Theme) -> Result<(), Box<dyn Error>>
     let mut workbook = Workbook::new();
     let ws = workbook.add_worksheet();
     ws.set_screen_gridlines(false);
+    use unicode_width::UnicodeWidthStr;
+    if grid.nc > 16384 || grid.nr > 1048576 {
+        return Err("Excel 크기 초과".into());
+    }
+    let mut widths = grid.widths.clone();
+    let anchors: BTreeSet<_> = grid.merges.iter().map(|m| (m.0, m.1)).collect();
 
     for ((r, c), cell) in &grid.g {
-        let f = xl_with_borders(xl_cell_format(cell), t, &cell.top, &cell.left, &cell.right, &cell.bottom);
+        if !cell.text.is_empty() && !anchors.contains(&(*r, *c)) {
+            let units = cell
+                .text
+                .lines()
+                .map(UnicodeWidthStr::width)
+                .max()
+                .unwrap_or(0)
+                + 3
+                + cell.indent * 2;
+            let w = widths.entry(*c).or_default();
+            *w = w.max(units.min(60) as f64);
+        }
+        let f = xl_with_borders(
+            xl_cell_format(cell),
+            t,
+            &cell.top,
+            &cell.left,
+            &cell.right,
+            &cell.bottom,
+        );
         let (row, col) = ((*r - 1) as u32, (*c - 1) as u16);
         match &cell.value {
+            Some(Value::Bool(b)) => {
+                ws.write_boolean_with_format(row, col, *b, &f)?;
+            }
             Some(Value::Number(n)) => {
                 ws.write_number_with_format(row, col, n.as_f64().unwrap_or(0.0), &f)?;
             }
@@ -1535,13 +1580,40 @@ fn render_xlsx(grid: &Grid, path: &str, t: &Theme) -> Result<(), Box<dyn Error>>
     // 병합: 영역 외곽 테두리(top-left.top/left, top-right.right, bottom-left.bottom) + top-left 서식
     for (r1, c1, r2, c2) in &grid.merges {
         let tl = grid.g.get(&(*r1, *c1)).cloned().unwrap_or_default();
-        let right = grid.g.get(&(*r1, *c2)).map(|x| x.right.clone()).unwrap_or_else(|| tl.right.clone());
-        let bottom = grid.g.get(&(*r2, *c1)).map(|x| x.bottom.clone()).unwrap_or_else(|| tl.bottom.clone());
+        let right = grid
+            .g
+            .get(&(*r1, *c2))
+            .map(|x| x.right.clone())
+            .unwrap_or_else(|| tl.right.clone());
+        let bottom = grid
+            .g
+            .get(&(*r2, *c1))
+            .map(|x| x.bottom.clone())
+            .unwrap_or_else(|| tl.bottom.clone());
         let f = xl_with_borders(xl_cell_format(&tl), t, &tl.top, &tl.left, &right, &bottom);
         let text = cell_display(&tl);
-        ws.merge_range((*r1 - 1) as u32, (*c1 - 1) as u16, (*r2 - 1) as u32, (*c2 - 1) as u16, &text, &f)?;
+        ws.merge_range(
+            (*r1 - 1) as u32,
+            (*c1 - 1) as u16,
+            (*r2 - 1) as u32,
+            (*c2 - 1) as u16,
+            &text,
+            &f,
+        )?;
     }
-    for (c, w) in &grid.widths {
+    for (&row, &level) in &grid.outline_rows {
+        for _ in 0..level {
+            ws.group_rows((row - 1) as u32, (row - 1) as u32)?;
+        }
+    }
+    for (&col, &level) in &grid.outline_cols {
+        for _ in 0..level {
+            ws.group_columns((col - 1) as u16, (col - 1) as u16)?;
+        }
+    }
+    ws.group_symbols_above(grid.summary_below == Some(false));
+    ws.group_symbols_to_left(grid.summary_right == Some(false));
+    for (c, w) in &widths {
         ws.set_column_width((*c - 1) as u16, *w)?;
     }
     for (r, h) in &grid.heights {
@@ -1577,12 +1649,41 @@ fn dx_borders(
         (TableCellBorderPosition::Bottom, bottom),
     ] {
         if let Some((sz, col)) = spec(w) {
-            b = b.set(TableCellBorder::new(pos).border_type(BorderType::Single).size(sz).color(col));
+            b = b.set(
+                TableCellBorder::new(pos)
+                    .border_type(BorderType::Single)
+                    .size(sz)
+                    .color(col),
+            );
         } else {
             b = b.set(TableCellBorder::new(pos).border_type(BorderType::Nil));
         }
     }
     b
+}
+
+fn office_widths(grid: &Grid) -> Vec<f64> {
+    use unicode_width::UnicodeWidthStr;
+    let merged: BTreeSet<_> = grid
+        .merges
+        .iter()
+        .chain(&grid.soft_merges)
+        .map(|m| (m.0, m.1))
+        .collect();
+    let mut widths = vec![0.51_f64; grid.nc];
+    for (&(r, c), cell) in &grid.g {
+        if merged.contains(&(r, c)) {
+            continue;
+        }
+        let units = cell
+            .text
+            .lines()
+            .map(UnicodeWidthStr::width)
+            .max()
+            .unwrap_or(0) as f64;
+        widths[c - 1] = widths[c - 1].max((0.18 + units * 0.092 * cell.size as f64 / 10.).min(5.8));
+    }
+    widths
 }
 
 fn render_docx(grid: &Grid, path: &str, t: &Theme) -> Result<(), Box<dyn Error>> {
@@ -1592,9 +1693,16 @@ fn render_docx(grid: &Grid, path: &str, t: &Theme) -> Result<(), Box<dyn Error>>
     };
     use std::fs::File;
 
+    if grid.nc > 63 {
+        return Err("Word 표는 최대 63열입니다. Excel을 선택하세요.".into());
+    }
     let rec = reconcile(grid);
-    let merges: Vec<(usize, usize, usize, usize)> =
-        grid.merges.iter().chain(grid.soft_merges.iter()).cloned().collect();
+    let merges: Vec<(usize, usize, usize, usize)> = grid
+        .merges
+        .iter()
+        .chain(grid.soft_merges.iter())
+        .cloned()
+        .collect();
 
     // Word vMerge 좌측선 버그 회피: 세로 병합을 '행별 가로 병합'으로 분해(텍스트=첫행, 채움=전행 반복)
     let mut covered: BTreeSet<(usize, usize)> = BTreeSet::new();
@@ -1623,19 +1731,36 @@ fn render_docx(grid: &Grid, path: &str, t: &Theme) -> Result<(), Box<dyn Error>>
             }
             let cell = grid.g.get(&(r, c)).unwrap_or(&default);
             let region = lead_region.get(&(r, c)).copied();
-            let fill = fill_over.get(&(r, c)).cloned().unwrap_or_else(|| cell.fill.clone());
+            let fill = fill_over
+                .get(&(r, c))
+                .cloned()
+                .unwrap_or_else(|| cell.fill.clone());
 
             let (top, left, right, bottom) = if let Some((br1, bc1, br2, bc2)) = region {
                 let (t0, l0, r0, b0) = region_border(&rec, br1, bc1, br2, bc2);
-                (if r == br1 { t0 } else { None }, l0, r0, if r == br2 { b0 } else { None })
+                (
+                    if r == br1 { t0 } else { None },
+                    l0,
+                    r0,
+                    if r == br2 { b0 } else { None },
+                )
             } else {
                 let (mut t0, mut l0, mut r0, mut b0) = region_border(&rec, r, c, r, c);
                 if is_dark(&cell.fill) {
-                    let gf = |rr: usize, cc: usize| grid.g.get(&(rr, cc)).and_then(|x| x.fill.clone());
-                    if l0.as_deref() == Some(HEAVY) && c > 1 && !is_dark(&gf(r, c - 1)) { l0 = None; }
-                    if r0.as_deref() == Some(HEAVY) && c < grid.nc && !is_dark(&gf(r, c + 1)) { r0 = None; }
-                    if t0.as_deref() == Some(HEAVY) && r > 1 && !is_dark(&gf(r - 1, c)) { t0 = None; }
-                    if b0.as_deref() == Some(HEAVY) && r < grid.nr && !is_dark(&gf(r + 1, c)) { b0 = None; }
+                    let gf =
+                        |rr: usize, cc: usize| grid.g.get(&(rr, cc)).and_then(|x| x.fill.clone());
+                    if l0.as_deref() == Some(HEAVY) && c > 1 && !is_dark(&gf(r, c - 1)) {
+                        l0 = None;
+                    }
+                    if r0.as_deref() == Some(HEAVY) && c < grid.nc && !is_dark(&gf(r, c + 1)) {
+                        r0 = None;
+                    }
+                    if t0.as_deref() == Some(HEAVY) && r > 1 && !is_dark(&gf(r - 1, c)) {
+                        t0 = None;
+                    }
+                    if b0.as_deref() == Some(HEAVY) && r < grid.nr && !is_dark(&gf(r + 1, c)) {
+                        b0 = None;
+                    }
                 }
                 (t0, l0, r0, b0)
             };
@@ -1663,10 +1788,19 @@ fn render_docx(grid: &Grid, path: &str, t: &Theme) -> Result<(), Box<dyn Error>>
 
             let mut tc = TableCell::new()
                 .add_paragraph(para)
-                .vertical_align(VAlignType::Center)
+                .vertical_align(if cell.top_align {
+                    VAlignType::Top
+                } else {
+                    VAlignType::Center
+                })
                 .set_borders(dx_borders(t, &top, &left, &right, &bottom));
             if let Some(f) = &fill {
-                tc = tc.shading(Shading::new().shd_type(ShdType::Clear).color("auto").fill(f.clone()));
+                tc = tc.shading(
+                    Shading::new()
+                        .shd_type(ShdType::Clear)
+                        .color("auto")
+                        .fill(f.clone()),
+                );
             }
             if let Some((_, bc1, _, bc2)) = region {
                 if bc2 > bc1 {
@@ -1675,77 +1809,189 @@ fn render_docx(grid: &Grid, path: &str, t: &Theme) -> Result<(), Box<dyn Error>>
             }
             cells.push(tc);
         }
-        rows.push(TableRow::new(cells));
+        rows.push(TableRow::new(cells).cant_split());
     }
 
-    // 열 너비(dxa) — 페이지 가용폭(약 6.5in)에 맞춰 스케일
-    let usable_in = 6.5_f64;
-    let raw: Vec<f64> = (1..=grid.nc).map(|c| grid.widths.get(&c).copied().unwrap_or(8.43) * 0.092).collect();
-    let sum: f64 = raw.iter().sum();
-    let scale = if sum > 0.0 { (usable_in / sum).min(1.0) } else { 1.0 };
-    let grid_dxa: Vec<usize> = raw.iter().map(|w| (w * scale * 1440.0).round() as usize).collect();
+    // Reserve enough space for displayed values before distributing spare width.
+    let mut raw = office_widths(grid);
+    let need: f64 = raw.iter().sum();
+    let usable_in = if need > 10.4 {
+        15.3
+    } else if need > 7.0 {
+        10.45
+    } else {
+        7.0
+    };
+    let ideal: Vec<_> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, w)| w.max(grid.widths.get(&(i + 1)).unwrap_or(&8.43) * 0.092))
+        .collect();
+    let slack = ideal.iter().sum::<f64>() - need;
+    let frac = if slack > 0. {
+        ((usable_in - need) / slack).clamp(0., 1.)
+    } else {
+        0.
+    };
+    for (w, best) in raw.iter_mut().zip(ideal) {
+        *w += frac * (best - *w)
+    }
+    let scale = (usable_in / raw.iter().sum::<f64>()).min(1.);
+    let grid_dxa: Vec<usize> = raw
+        .iter()
+        .map(|w| (w * scale * 1440.0).round() as usize)
+        .collect();
     let total: usize = grid_dxa.iter().sum();
 
-    let table = Table::new(rows).layout(TableLayoutType::Fixed).set_grid(grid_dxa).width(total, WidthType::Dxa);
-    let doc = Docx::new().add_table(table);
-    let file = File::create(path)?;
-    doc.build().pack(file)?;
-    Ok(())
-}
-
-fn generate(model: &Value, out: &str, orient: &str, theme_name: &str) -> Result<(), Box<dyn Error>> {
-    let ext = Path::new(out)
-        .extension()
-        .and_then(|x| x.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let t = theme(theme_name)?;
-    let grid = themed(layout(model, orient)?, theme_name)?;
-    match ext.as_str() {
-        "xlsx" => render_xlsx(&grid, out, &t),
-        "docx" => render_docx(&grid, out, &t),
-        "pptx" => Err("pptx is not supported in the Rust build; use the Python engine.".into()),
-        _ => Err("output extension must be .xlsx or .docx".into()),
+    let table = Table::new(rows)
+        .layout(TableLayoutType::Fixed)
+        .set_grid(grid_dxa)
+        .width(total, WidthType::Dxa);
+    let mut doc = Docx::new().add_table(table);
+    if need > 7.0 {
+        doc = doc.page_orient(docx_rs::PageOrientationType::Landscape);
+        doc = if need > 10.4 {
+            doc.page_size(23811, 16838)
+        } else {
+            doc.page_size(16838, 11906)
+        };
     }
-}
-
-fn usage() -> &'static str {
-    "drilldown-table <data.{yaml,json}> <out.{xlsx,docx}> [row|column|both] [color|grey|mono] [corner]\n  (style 'band' is Python-only: py drilldown_table.py DATA OUT row THEME band)"
+    let file = File::create(path)?;
+    let mut package = doc.build();
+    let xml = String::from_utf8(package.document)?;
+    // docx-rs has no repeating-header setting on TableRow.
+    package.document=xml.replacen("</w:trPr>","<w:tblHeader/></w:trPr>",grid.freeze.unwrap().0-1)
+    .replace("<w:pPr>",r#"<w:pPr><w:spacing w:after="0" w:before="0"/>"#)
+    .replace("</w:tblPr>",r#"<w:tblCellMar><w:left w:w="55" w:type="dxa"/><w:right w:w="55" w:type="dxa"/></w:tblCellMar></w:tblPr>"#)
+    .replace(r#"w:right="1701""#,r#"w:right="864""#).replace(r#"w:left="1701""#,r#"w:left="864""#).into_bytes();
+    package.pack(file)?;
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args: Vec<String> = env::args().skip(1).collect();
-    if args.iter().any(|x| x == "-h" || x == "--help") || args.len() < 2 {
-        eprintln!("{}", usage());
-        if args.len() < 2 {
-            std::process::exit(2);
+    if args.is_empty() || args.iter().any(|x| x == "--help" || x == "-h") {
+        println!("drilldown-table [--check|--preview] DATA [OUT] [row|column|both] [color|grey|mono] [corner|band] [--depth 2..8] [--dump-ir]\nDATA: YAML, JSON, XLSX, TSV or - (TSV stdin). OUT: XLSX, DOCX, PPTX. Omit OUT for --check or --preview. --new uses a numbered filename if OUT exists.");
+        return if args.is_empty() {
+            Err("missing input".into())
+        } else {
+            Ok(())
+        };
+    }
+    let depth = if let Some(i) = args.iter().position(|x| x == "--depth") {
+        args.remove(i);
+        let d = args.get(i).ok_or("missing depth")?.parse::<usize>()?;
+        args.remove(i);
+        if !(2..=8).contains(&d) {
+            return Err("분류 열 수는 2~8입니다.".into());
         }
+        Some(d)
+    } else {
+        None
+    };
+    let preview = args.iter().any(|x| x == "--preview");
+    let new_path = args.iter().any(|x| x == "--new");
+    args.retain(|x| x != "--preview" && x != "--new");
+    let dump = args.iter().any(|x| x == "--dump-ir");
+    let check_only = preview || args.iter().any(|x| x == "--check");
+    args.retain(|x| x != "--dump-ir" && x != "--check");
+    if check_only && !args.is_empty() {
+        args.insert(1, String::new())
+    }
+    if !(2..=5).contains(&args.len()) {
+        return Err("인수를 확인하세요. --help".into());
+    }
+    let data = &args[0];
+    let out = Path::new(&args[1]);
+    let o = args.get(2).map(String::as_str).unwrap_or("row");
+    let name = args.get(3).map(String::as_str).unwrap_or("color");
+    let style = args.get(4).map(String::as_str).unwrap_or("corner");
+    let t = theme(name)?;
+    let model = input::read(data, o, depth)?;
+    check::validate(&model, o)?;
+    if o != "both" {
+        check::warn(&nodes_of(&model)?, arr(&model, "attributes")?, "")
+    }
+    let mut grid = layout(&model, o)?;
+    match style {
+        "corner" => grid = themed(grid, name)?,
+        "band" if o == "row" && name != "mono" => band::apply(&mut grid, name == "grey"),
+        _ => return Err("band는 row와 color 또는 grey만 지원합니다.".into()),
+    }
+    if dump {
+        println!("{}", serde_json::to_string_pretty(&dump_ir(&grid))?);
         return Ok(());
     }
-    let dump_ir_flag = args.iter().position(|x| x == "--dump-ir");
-    if let Some(i) = dump_ir_flag {
-        args.remove(i);
-    }
-    let data_path = args.get(0).cloned().ok_or("missing data path")?;
-    let out_path = args.get(1).cloned().ok_or("missing output path")?;
-    let orient = args.get(2).map(String::as_str).unwrap_or("row");
-    let theme_name = args.get(3).map(String::as_str).unwrap_or("color");
-    if let Some(style) = args.get(4) {
-        if style != "corner" {
-            return Err(format!(
-                "style '{style}' is not supported in the Rust build (corner only). \
-                 Use the Python engine: py drilldown_table.py DATA OUT row {theme_name} band"
-            )
-            .into());
+    if preview {
+        for r in 1..=grid.nr.min(100) {
+            let row: Vec<_> = (1..=grid.nc.min(30))
+                .map(|c| {
+                    grid.g
+                        .get(&(r, c))
+                        .map(|v| v.text.replace(['\n', '\r', '\t'], " "))
+                        .unwrap_or_default()
+                })
+                .collect();
+            println!("{}", row.join("\t"));
         }
     }
-    let model = load_data(&data_path)?;
-    if dump_ir_flag.is_some() {
-        let grid = themed(layout(&model, orient)?, theme_name)?;
-        println!("{}", serde_json::to_string_pretty(&dump_ir(&grid))?);
-    } else {
-        generate(&model, &out_path, orient, theme_name)?;
-        println!("saved {}  (orient={}, theme={})", out_path, orient, theme_name);
+    if check_only {
+        println!("OK {} x {}", grid.nr, grid.nc);
+        return Ok(());
     }
+    if out.exists() && data != "-" && out.canonicalize()? == Path::new(data).canonicalize()? {
+        return Err("입력과 출력 파일이 같습니다.".into());
+    }
+    let ext = out
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let dir = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let tmp = tempfile::Builder::new()
+        .suffix(&format!(".{ext}"))
+        .tempfile_in(dir)?
+        .into_temp_path();
+    let path = tmp.to_str().ok_or("invalid path")?;
+    match ext.as_str() {
+        "xlsx" => render_xlsx(&grid, path, &t)?,
+        "docx" => render_docx(&grid, path, &t)?,
+        "pptx" => slides::render(&grid, path, &t, o)?,
+        _ => return Err("출력 확장자는 xlsx, docx, pptx 중 하나입니다.".into()),
+    }
+    {
+        let mut z = zip::ZipArchive::new(fs::File::open(path)?)?;
+        z.by_name("[Content_Types].xml")?;
+        for i in 0..z.len() {
+            std::io::copy(&mut z.by_index(i)?, &mut std::io::sink())?;
+        }
+    }
+    let mut target = out.to_path_buf();
+    if new_path {
+        let mut pending = tmp;
+        let mut i = 1;
+        loop {
+            match pending.persist_noclobber(&target) {
+                Ok(()) => break,
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    pending = e.path;
+                    i += 1;
+                    target = out.with_file_name(format!(
+                        "{}_{}.{}",
+                        out.file_stem().unwrap().to_string_lossy(),
+                        i,
+                        ext
+                    ));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    } else {
+        tmp.persist(out)?;
+    }
+    println!("saved {}", target.display());
     Ok(())
 }
