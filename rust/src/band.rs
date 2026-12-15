@@ -15,6 +15,7 @@ pub fn apply(g: &mut Grid, grey: bool) {
             fills.get(level).copied()
         }
     };
+    g.word_merges.clear();
     g.outline_rows.clear();
     g.summary_below = None;
     g.freeze = Some((first, 1));

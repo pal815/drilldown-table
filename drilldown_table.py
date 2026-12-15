@@ -140,6 +140,7 @@ class Grid:
     def __init__(self):
         self.g = {}
         self.merges = []                 # 실제 병합(전 백엔드)
+        self.word_merges = []
         self.soft_merges = []            # 시각 병합(docx/pptx 텍스트 spanning 전용, xlsx 무시)
         self.widths = {}
         self.heights = {}
@@ -262,6 +263,8 @@ def _outer(grid, r1, c1, r2, c2):
 
 
 def _vband(grid, col, b0, b1):
+    if b1 > b0:
+        grid.word_merges.append((b0, col, b1, col))
     _box(grid.cell(b0, col), t=HEAVY, l=HEAVY)
     for rr in range(b0 + 1, b1 + 1):
         _box(grid.cell(rr, col), l=HEAVY, r=HEAVY, b=(HEAVY if rr == b1 else None))
@@ -358,6 +361,8 @@ def _build_row(grid, m):
     _grid_borders(grid, hdr, C0, last, ncol)
     _outer(grid, hdr, C0, last, ncol)
     if not levels:                           # 2단계 호환: 코너 칸막이 투명
+        if DEPTH > 1:
+            grid.word_merges.append((hdr, C0, hdr, DEPTH))
         grid.cell(hdr, C0).right = None
         grid.cell(hdr, C0 + 1).left = None
     for (level, r0, r1, is_grp) in flat:     # Pass A: 헤더 단계 헤드라인 상단 + 하단 구분/블록선
@@ -370,6 +375,10 @@ def _build_row(grid, m):
                 _edges(grid.cell(r0, c), bottom=HEAVY)
     for (level, r0, r1, is_grp) in flat:     # Pass B: 세로 띠 / 최하위 잎 좌측 + 아웃라인
         lcol = C0 + level
+        # Keep the parent column intact. Merge the unused part of its headline.
+        start = lcol + int(is_grp)
+        if start < DEPTH:
+            grid.word_merges.append((r0, start, r0, DEPTH))
         if level < DEPTH - 1:
             if is_grp:
                 _vband(grid, lcol, r0, r1)               # 다행 그룹 띠(_box 덮어쓰므로 Pass A 뒤)
@@ -567,6 +576,9 @@ def _build_column_ndepth(grid, m):
                 _edges(grid.cell(rr, c0), right=HEAVY)
     for (level, c0, c1, is_grp) in flat:                    # Pass B: 가로 띠 / 최하위 잎 상단
         lrow = R0 + level
+        start = lrow + int(is_grp)
+        if start < R_DATA0 - 1:
+            grid.word_merges.append((start, c0, R_DATA0-1, c0))
         if level < DEPTH - 1:
             if is_grp:
                 _hband(grid, lrow, c0, c1)
@@ -620,6 +632,8 @@ def _build_column_2level(grid, m):
                    bold=True, fill=HEAD_FILL, align=(A_LEFT if cc == c0 else None))
         if c1 > c0:
             grid.soft_merges.append((r_item, c0, r_item, c1))
+        elif summ is not None:
+            grid.word_merges.append((r_item, c0, r_sub, c0))
         blocks.append((c0, sub_first if summ is not None else c0, c1))
 
     last_c = c - 1
@@ -677,6 +691,8 @@ def _build_both(grid, m):
     for (cgrp, (c0, _sf, c1)) in zip(cg, col_blocks):
         for cc in range(c0, c1 + 1):                                  # 연도 행 전체 HEAD_FILL → 헤더 느낌(계 서브라벨과 동색)
             _style(_lbl(grid, r_citem, cc, cgrp["label"] if cc == c0 else None), bold=True, fill=HEAD_FILL, align=A_LEFT)
+    for start, _, end in col_blocks:
+        grid.word_merges.append((r_citem, start, r_citem, end))
     for cidx, ci, cd in ccols:
         if cd is None:
             _style(grid.cell(r_csub, cidx), fill=HEAD_FILL)
@@ -1116,12 +1132,13 @@ def render_docx(grid, doc, *, grid_color=C_GRID, heavy_color=C_HEAVY):
     tlay = OxmlElement("w:tblLayout"); tlay.set(qn("w:type"), "fixed")
     tbl._tbl.tblPr.append(tlay)
     cm = OxmlElement("w:tblCellMar")              # 여백 축소(좁은 열에서 줄바꿈 방지)
-    for s, w in (("left", 55), ("right", 55), ("top", 15), ("bottom", 15)):
+    pad = 15 if getattr(grid, "_style", "") == "band" else 34
+    for s, w in (("left", 75), ("right", 75), ("top", pad), ("bottom", pad)):
         e = OxmlElement("w:" + s); e.set(qn("w:w"), str(w)); e.set(qn("w:type"), "dxa"); cm.append(e)
     tbl._tbl.tblPr.append(cm)
 
-    # Word vMerge 좌측선 버그 회피 → 세로 병합을 '행별 가로 병합'으로 분해(텍스트=첫행, 채움=전행 동일)
-    merges = grid.merges + grid.soft_merges
+    # Word needs real rectangular merges, including the label column of each group.
+    merges = grid.merges + grid.soft_merges + grid.word_merges
     covered, lead_region = set(), {}
     for (r1, c1, r2, c2) in merges:
         anchor = grid.g.get((r1, c1)) or GCell()
@@ -1138,8 +1155,10 @@ def render_docx(grid, doc, *, grid_color=C_GRID, heavy_color=C_HEAVY):
 
     cells = [row.cells for row in tbl.rows]
     for r in range(1, grid.nr + 1):
+        trpr = tbl.rows[r-1]._tr.get_or_add_trPr()
+        trpr.append(OxmlElement("w:cantSplit"))
         if grid.freeze and r < grid.freeze[0]:
-            tbl.rows[r-1]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+            trpr.append(OxmlElement("w:tblHeader"))
         for c in range(1, grid.nc + 1):
             if (r, c) in covered:
                 continue
@@ -1166,6 +1185,11 @@ def render_docx(grid, doc, *, grid_color=C_GRID, heavy_color=C_HEAVY):
             if reg:
                 br1, bc1, br2, bc2 = reg
                 t, l, rt, b = _region_border(rec, br1, bc1, br2, bc2)
+                # Let the adjacent detail cells draw the variable arms of the corner.
+                if br2 > br1 and br1 >= grid.freeze[0]:
+                    rt = None
+                if bc2 > bc1 and br1 < grid.freeze[0]-1 and bc1 > 1:
+                    b = None
                 borders(tc, {"top": t if r == br1 else None, "left": l,
                              "right": rt, "bottom": b if r == br2 else None})
             else:
@@ -1181,6 +1205,13 @@ def render_docx(grid, doc, *, grid_color=C_GRID, heavy_color=C_HEAVY):
                     if b == HEAVY and r < grid.nr and not _is_dark((gg((r + 1, c)) or GCell()).fill):
                         b = None
                 borders(tc, {"top": t, "left": l, "right": rt, "bottom": b})
+            if reg and reg[0] < reg[2]:
+                merge = OxmlElement("w:vMerge")
+                merge.set(qn("w:val"), "restart" if r == reg[0] else "continue")
+                pr = tc._tc.get_or_add_tcPr()
+                pr.insert_element_before(merge, "w:tcBorders", "w:shd", "w:vAlign")
+                if r >= grid.freeze[0]:
+                    tc.vertical_alignment = WD_ALIGN_VERTICAL.TOP
             if cell.numfmt:
                 tc._tc.get_or_add_tcPr().append(OxmlElement("w:noWrap"))
 

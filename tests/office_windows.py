@@ -21,6 +21,9 @@ def matrix():
                 yield f, m, o, t, "corner"
     for t in ("grey", "color"):
         yield "five", g.load_data(ROOT/"examples/sample_nodes_band.yaml"), "row", t, "band"
+    yield "single", {"title":"사업부별 합계","attributes":["매출"],"items":[
+        {"label":"국내","summary":[123]}, {"label":"해외","summary":[222],"details":[
+          {"label":"일본","values":[222]}]}]}, "column","color","corner"
     yield "optional", {"title":"합계 생략", "attributes":["수량"],"items":[
          {"label":"지역","summary":None,"details":[{"label":"서울","values":[5]}]}]}, "column","grey","corner"
     yield "special", {"title":"비율 & 증감 <1>", "attributes":["금액","비중","코드"],
@@ -106,7 +109,10 @@ def word(app,path,grid,o):
         doc.Repaginate()
         pages=doc.ComputeStatistics(2)
         if pages>1:
-            assert tbl.Rows(1).HeadingFormat,"missing repeating header"
+            # Word disallows indexed Rows access for vertically merged tables.
+            from docx import Document
+            from docx.oxml.ns import qn
+            assert Document(path).tables[0].rows[0]._tr.find(".//"+qn("w:tblHeader")) is not None
         doc.ExportAsFixedFormat(str(path.with_suffix(".docx.pdf")),17)
         return f"{pages} pages"
     finally:

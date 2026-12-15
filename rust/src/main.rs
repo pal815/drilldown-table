@@ -144,6 +144,7 @@ impl Default for GCell {
 struct Grid {
     g: BTreeMap<(usize, usize), GCell>,
     merges: Vec<(usize, usize, usize, usize)>,
+    word_merges: Vec<(usize, usize, usize, usize)>,
     soft_merges: Vec<(usize, usize, usize, usize)>,
     widths: BTreeMap<usize, f64>,
     heights: BTreeMap<usize, f64>,
@@ -162,6 +163,7 @@ impl Grid {
         Self {
             g: BTreeMap::new(),
             merges: Vec::new(),
+            word_merges: Vec::new(),
             soft_merges: Vec::new(),
             widths: BTreeMap::new(),
             heights: BTreeMap::new(),
@@ -560,6 +562,9 @@ fn outer(grid: &mut Grid, r1: usize, c1: usize, r2: usize, c2: usize) {
 }
 
 fn vband(grid: &mut Grid, col: usize, b0: usize, b1: usize) {
+    if b1 > b0 {
+        grid.word_merges.push((b0, col, b1, col));
+    }
     box_edges(grid.cell(b0, col), Some(HEAVY), Some(HEAVY), None, None);
     for rr in (b0 + 1)..=b1 {
         box_edges(
@@ -740,6 +745,9 @@ fn build_row(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>> {
     grid_borders(grid, hdr, c0, last, ncol);
     outer(grid, hdr, c0, last, ncol);
     if levels.is_none() {
+        if depth > 1 {
+            grid.word_merges.push((hdr, c0, hdr, depth));
+        }
         grid.cell(hdr, c0).right = None;
         grid.cell(hdr, c0 + 1).left = None;
     }
@@ -757,6 +765,10 @@ fn build_row(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>> {
     }
     for (level, r0, r1, is_grp) in &flat {
         let lcol = c0 + *level;
+        let start = lcol + usize::from(*is_grp);
+        if start < depth {
+            grid.word_merges.push((*r0, start, *r0, depth));
+        }
         if *level < depth - 1 {
             if *is_grp {
                 vband(grid, lcol, *r0, *r1);
@@ -916,6 +928,10 @@ fn build_column_ndepth(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>>
     }
     for (level, c0, c1, is_grp) in &flat {
         let lrow = r0 + *level;
+        let start = lrow + usize::from(*is_grp);
+        if start < r_data0 - 1 {
+            grid.word_merges.push((start, *c0, r_data0 - 1, *c0));
+        }
         if *level < depth - 1 {
             if *is_grp {
                 hband(grid, lrow, *c0, *c1);
@@ -1021,6 +1037,8 @@ fn build_column_2level(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>>
         }
         if c1 > c0 {
             grid.soft_merges.push((r_item, c0, r_item, c1));
+        } else if summ.is_some() {
+            grid.word_merges.push((r_item, c0, r_sub, c0));
         }
         blocks.push((c0, if summ.is_some() { sub_first } else { c0 }, c1));
     }
@@ -1131,6 +1149,7 @@ fn build_both(grid: &mut Grid, m: &Value) -> Result<(), Box<dyn Error>> {
     style(cell, true, 10, C_WHITE, Some(C_NAVY), Some(A_CENTER));
 
     for (cgrp, (c0, _, c1)) in cg.iter().zip(col_blocks.iter()) {
+        grid.word_merges.push((r_citem, *c0, r_citem, *c1));
         let lab = label(cgrp)?;
         for cc in *c0..=*c1 {
             let text = if cc == *c0 { Some(lab.as_str()) } else { None };
@@ -1701,10 +1720,11 @@ fn render_docx(grid: &Grid, path: &str, t: &Theme) -> Result<(), Box<dyn Error>>
         .merges
         .iter()
         .chain(grid.soft_merges.iter())
+        .chain(grid.word_merges.iter())
         .cloned()
         .collect();
 
-    // Word vMerge 좌측선 버그 회피: 세로 병합을 '행별 가로 병합'으로 분해(텍스트=첫행, 채움=전행 반복)
+    // Use one gridSpan per physical row, with vMerge for vertical groups.
     let mut covered: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut lead_region: BTreeMap<(usize, usize), (usize, usize, usize, usize)> = BTreeMap::new();
     let mut fill_over: BTreeMap<(usize, usize), Option<String>> = BTreeMap::new();
@@ -1737,7 +1757,15 @@ fn render_docx(grid: &Grid, path: &str, t: &Theme) -> Result<(), Box<dyn Error>>
                 .unwrap_or_else(|| cell.fill.clone());
 
             let (top, left, right, bottom) = if let Some((br1, bc1, br2, bc2)) = region {
-                let (t0, l0, r0, b0) = region_border(&rec, br1, bc1, br2, bc2);
+                let (t0, l0, mut r0, mut b0) = region_border(&rec, br1, bc1, br2, bc2);
+                let first = grid.freeze.unwrap().0;
+                // The detail row/column owns the inner corner, not the entire merged edge.
+                if br2 > br1 && br1 >= first {
+                    r0 = None;
+                }
+                if bc2 > bc1 && br1 < first - 1 && bc1 > 1 {
+                    b0 = None;
+                }
                 (
                     if r == br1 { t0 } else { None },
                     l0,
@@ -1802,7 +1830,17 @@ fn render_docx(grid: &Grid, path: &str, t: &Theme) -> Result<(), Box<dyn Error>>
                         .fill(f.clone()),
                 );
             }
-            if let Some((_, bc1, _, bc2)) = region {
+            if let Some((br1, bc1, br2, bc2)) = region {
+                if br2 > br1 {
+                    tc = tc.vertical_merge(if r == br1 {
+                        docx_rs::VMergeType::Restart
+                    } else {
+                        docx_rs::VMergeType::Continue
+                    });
+                    if br1 >= grid.freeze.unwrap().0 {
+                        tc = tc.vertical_align(VAlignType::Top);
+                    }
+                }
                 if bc2 > bc1 {
                     tc = tc.grid_span(bc2 - bc1 + 1);
                 }
@@ -1860,9 +1898,11 @@ fn render_docx(grid: &Grid, path: &str, t: &Theme) -> Result<(), Box<dyn Error>>
     let mut package = doc.build();
     let xml = String::from_utf8(package.document)?;
     // docx-rs has no repeating-header setting on TableRow.
+    let pad = if grid.freeze.unwrap().1 == 1 { 15 } else { 34 };
     package.document=xml.replacen("</w:trPr>","<w:tblHeader/></w:trPr>",grid.freeze.unwrap().0-1)
     .replace("<w:pPr>",r#"<w:pPr><w:spacing w:after="0" w:before="0"/>"#)
-    .replace("</w:tblPr>",r#"<w:tblCellMar><w:left w:w="55" w:type="dxa"/><w:right w:w="55" w:type="dxa"/></w:tblCellMar></w:tblPr>"#)
+    .replace("</w:tblPr>",&format!(r#"<w:tblCellMar><w:top w:w="{pad}" w:type="dxa"/><w:left w:w="75" w:type="dxa"/><w:bottom w:w="{pad}" w:type="dxa"/><w:right w:w="75" w:type="dxa"/></w:tblCellMar></w:tblPr>"#))
+    .replace(r#"w:top="1985""#,r#"w:top="792""#).replace(r#"w:bottom="1701""#,r#"w:bottom="792""#)
     .replace(r#"w:right="1701""#,r#"w:right="864""#).replace(r#"w:left="1701""#,r#"w:left="864""#).into_bytes();
     package.pack(file)?;
     Ok(())
